@@ -27,9 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::ui::draw::{Glyph, GraphicsCanvas};
 use crate::ui::theme::EffectiveTheme;
 use crate::ui::theme_palette::{palette_for, scale_alpha};
-use crate::ui::{ID_MENU_ABOUT, ID_MENU_EXIT, ID_MENU_NEW_PRIVATE, ID_MENU_SETTINGS};
+use crate::ui::{
+    ID_MENU_ABOUT, ID_MENU_EXIT, ID_MENU_NEW_PRIVATE, ID_MENU_NEW_TAB, ID_MENU_SETTINGS,
+};
 
-const ITEM_COUNT: usize = 4;
 const TIMER_HOVER_ANIM: usize = 1;
 const HOVER_FRAME_MS: u32 = 16;
 const HOVER_STEP: f32 = 16.0 / 100.0;
@@ -37,34 +38,66 @@ const HOVER_STEP: f32 = 16.0 / 100.0;
 static REGISTER_POPUP_CLASS: Once = Once::new();
 
 #[derive(Clone, Copy)]
-struct MenuItemDef {
-    id: u32,
-    glyph: Glyph,
-    label: &'static str,
+pub struct PopupOption<'a> {
+    pub id: u32,
+    pub label: &'a str,
+    pub selected: bool,
 }
 
-const ITEMS: [MenuItemDef; ITEM_COUNT] = [
-    MenuItemDef {
-        id: ID_MENU_NEW_PRIVATE,
-        glyph: Glyph::Shield,
-        label: "New Private Window",
-    },
-    MenuItemDef {
-        id: ID_MENU_SETTINGS,
-        glyph: Glyph::Gear,
-        label: "Settings...",
-    },
-    MenuItemDef {
-        id: ID_MENU_ABOUT,
-        glyph: Glyph::Info,
-        label: "About Myna",
-    },
-    MenuItemDef {
-        id: ID_MENU_EXIT,
-        glyph: Glyph::Power,
-        label: "Exit",
-    },
-];
+#[derive(Clone)]
+struct PopupRow {
+    id: u32,
+    glyph: Option<Glyph>,
+    label: String,
+    shortcut: &'static str,
+    divider_after: bool,
+    selected_mark: bool,
+}
+
+fn main_menu_rows() -> Vec<PopupRow> {
+    vec![
+        PopupRow {
+            id: ID_MENU_NEW_TAB,
+            glyph: Some(Glyph::Plus),
+            label: "New Tab".to_string(),
+            shortcut: "Ctrl+T",
+            divider_after: true,
+            selected_mark: false,
+        },
+        PopupRow {
+            id: ID_MENU_NEW_PRIVATE,
+            glyph: Some(Glyph::Shield),
+            label: "New Private Window".to_string(),
+            shortcut: "",
+            divider_after: false,
+            selected_mark: false,
+        },
+        PopupRow {
+            id: ID_MENU_SETTINGS,
+            glyph: Some(Glyph::Gear),
+            label: "Settings...".to_string(),
+            shortcut: "",
+            divider_after: false,
+            selected_mark: false,
+        },
+        PopupRow {
+            id: ID_MENU_ABOUT,
+            glyph: Some(Glyph::Info),
+            label: "About Myna".to_string(),
+            shortcut: "",
+            divider_after: true,
+            selected_mark: false,
+        },
+        PopupRow {
+            id: ID_MENU_EXIT,
+            glyph: Some(Glyph::Power),
+            label: "Exit".to_string(),
+            shortcut: "",
+            divider_after: false,
+            selected_mark: false,
+        },
+    ]
+}
 
 struct PopupState {
     hwnd: HWND,
@@ -78,10 +111,12 @@ struct PopupState {
     total_h: i32,
     screen_x: i32,
     screen_y: i32,
-    item_rects: [[f32; 4]; ITEM_COUNT],
-    divider_y: f32,
+    item_h: i32,
+    rows: Vec<PopupRow>,
+    item_rects: Vec<[f32; 4]>,
+    divider_ys: Vec<f32>,
     hovered: Option<usize>,
-    hover_alpha: [f32; ITEM_COUNT],
+    hover_alpha: Vec<f32>,
     tracking_mouse: bool,
     selected: Option<u32>,
     done: bool,
@@ -96,24 +131,31 @@ impl PopupState {
         shadow: i32,
         card_w: i32,
         card_h: i32,
+        item_h: i32,
         screen_x: i32,
         screen_y: i32,
+        rows: Vec<PopupRow>,
     ) -> Self {
         let pad = scale(8, dpi);
-        let item_h = scale(40, dpi);
         let div_h = scale(9, dpi);
 
-        let mut item_rects = [[0.0; 4]; ITEM_COUNT];
+        let mut item_rects = Vec::with_capacity(rows.len());
+        let mut divider_ys = Vec::new();
         let item_w = (card_w - pad * 2) as f32;
         let mut y = shadow + pad;
-        for (i, rect) in item_rects.iter_mut().enumerate() {
-            *rect = [(shadow + pad) as f32, y as f32, item_w, item_h as f32];
+        for row in &rows {
+            item_rects.push([(shadow + pad) as f32, y as f32, item_w, item_h as f32]);
             y += item_h;
-            if i == 2 {
+            if row.divider_after {
+                divider_ys.push((y + div_h / 2) as f32);
                 y += div_h;
             }
         }
-        let divider_y = (shadow + pad + item_h * 3 + div_h / 2) as f32;
+        let hovered = rows.iter().position(|r| r.selected_mark);
+        let hover_alpha = rows
+            .iter()
+            .map(|r| if r.selected_mark { 0.45 } else { 0.0 })
+            .collect();
 
         Self {
             hwnd,
@@ -127,10 +169,12 @@ impl PopupState {
             total_h: card_h + shadow * 2,
             screen_x,
             screen_y,
+            item_h,
+            rows,
             item_rects,
-            divider_y,
-            hovered: None,
-            hover_alpha: [0.0; ITEM_COUNT],
+            divider_ys,
+            hovered,
+            hover_alpha,
             tracking_mouse: false,
             selected: None,
             done: false,
@@ -148,7 +192,7 @@ impl PopupState {
 
     fn step_animation(&mut self) -> bool {
         let mut animating = false;
-        for i in 0..ITEM_COUNT {
+        for i in 0..self.rows.len() {
             let target = if self.hovered == Some(i) { 1.0 } else { 0.0 };
             let current = self.hover_alpha[i];
             if (current - target).abs() <= HOVER_STEP {
@@ -285,9 +329,13 @@ impl PopupState {
         let icon_size = 18.0 * dpi_scale;
         let icon_gap = 10.0 * dpi_scale;
         let item_radius = 8.0 * dpi_scale;
-        let font_px = 13.5 * dpi_scale;
+        let font_px = if self.item_h < scale(38, self.dpi) {
+            13.0 * dpi_scale
+        } else {
+            13.5 * dpi_scale
+        };
 
-        for (i, item) in ITEMS.iter().enumerate() {
+        for (i, item) in self.rows.iter().enumerate() {
             let [ix, iy, iw, ih] = self.item_rects[i];
             let alpha = self.hover_alpha[i];
 
@@ -315,24 +363,63 @@ impl PopupState {
                 palette.popup_text
             };
 
-            let icon_x = ix + item_pad_x;
-            let icon_y = iy + (ih - icon_size) * 0.5;
-            canvas.draw_glyph(item.glyph, icon_x, icon_y, icon_size, fg);
+            let text_x = if let Some(glyph) = item.glyph {
+                let icon_x = ix + item_pad_x;
+                let icon_y = iy + (ih - icon_size) * 0.5;
+                canvas.draw_glyph(glyph, icon_x, icon_y, icon_size, fg);
+                icon_x + icon_size + icon_gap
+            } else {
+                ix + item_pad_x
+            };
 
-            let text_x = icon_x + icon_size + icon_gap;
-            let text_w = (iw - (text_x - ix) - item_pad_x).max(20.0);
-            canvas.draw_text(item.label, [text_x, iy, text_w, ih], font_px, fg);
+            let shortcut_w = if item.shortcut.is_empty() {
+                0.0
+            } else {
+                48.0 * dpi_scale
+            };
+            let dot_w = if item.selected_mark {
+                14.0 * dpi_scale
+            } else {
+                0.0
+            };
+            let text_w = (iw - (text_x - ix) - item_pad_x - shortcut_w - dot_w).max(20.0);
+            canvas.draw_text(&item.label, [text_x, iy, text_w, ih], font_px, fg);
+            if !item.shortcut.is_empty() {
+                let sc_fg = if alpha > 0.45 { fg } else { palette.text_muted };
+                canvas.draw_text(
+                    item.shortcut,
+                    [
+                        ix + iw - item_pad_x - shortcut_w + 4.0 * dpi_scale,
+                        iy,
+                        shortcut_w,
+                        ih,
+                    ],
+                    font_px * 0.85,
+                    sc_fg,
+                );
+            } else if item.selected_mark {
+                let dot = 6.0 * dpi_scale;
+                let dx = ix + iw - item_pad_x - dot;
+                let dy = iy + (ih - dot) * 0.5;
+                canvas.rounded_rect_fill(
+                    [dx, dy, dot, dot],
+                    dot * 0.5,
+                    &[palette.tab_active_border],
+                );
+            }
         }
 
         let div_pad = 12.0 * dpi_scale;
-        canvas.draw_line(
-            cx + div_pad,
-            self.divider_y,
-            cx + cw - div_pad,
-            self.divider_y,
-            palette.popup_divider,
-            1.0,
-        );
+        for &div_y in &self.divider_ys {
+            canvas.draw_line(
+                cx + div_pad,
+                div_y,
+                cx + cw - div_pad,
+                div_y,
+                palette.popup_divider,
+                1.0,
+            );
+        }
     }
 }
 
@@ -348,9 +435,49 @@ impl PopupMenu {
         dpi: u32,
         on_select: F,
     ) {
-        let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
-            return;
-        };
+        let rows = main_menu_rows();
+        let card_w = scale(236, dpi);
+        let item_h = scale(40, dpi);
+        if let Some(id) = Self::show_rows(parent, anchor_rect, card_w, item_h, effective, dpi, rows)
+        {
+            on_select(id);
+        }
+    }
+
+    /// Shows a candy picker dropdown anchored below `anchor_rect` and returns the selected option ID.
+    pub fn show_picker(
+        parent: HWND,
+        anchor_rect: RECT,
+        card_w: i32,
+        effective: EffectiveTheme,
+        dpi: u32,
+        options: &[PopupOption<'_>],
+    ) -> Option<u32> {
+        let rows: Vec<PopupRow> = options
+            .iter()
+            .map(|opt| PopupRow {
+                id: opt.id,
+                glyph: None,
+                label: opt.label.to_string(),
+                shortcut: "",
+                divider_after: false,
+                selected_mark: opt.selected,
+            })
+            .collect();
+        let item_h = scale(34, dpi);
+        Self::show_rows(parent, anchor_rect, card_w, item_h, effective, dpi, rows)
+    }
+
+    fn show_rows(
+        parent: HWND,
+        anchor_rect: RECT,
+        card_w: i32,
+        item_h: i32,
+        effective: EffectiveTheme,
+        dpi: u32,
+        rows: Vec<PopupRow>,
+    ) -> Option<u32> {
+        let hinstance = unsafe { GetModuleHandleW(None) }.ok()?;
 
         let class_name = w!("MynaCandyPopupMenu");
         REGISTER_POPUP_CLASS.call_once(|| {
@@ -366,10 +493,9 @@ impl PopupMenu {
         });
 
         let pad = scale(8, dpi);
-        let item_h = scale(40, dpi);
         let div_h = scale(9, dpi);
-        let card_w = scale(224, dpi);
-        let card_h = pad * 2 + item_h * (ITEM_COUNT as i32) + div_h;
+        let div_count = rows.iter().filter(|r| r.divider_after).count() as i32;
+        let card_h = pad * 2 + item_h * (rows.len() as i32) + div_h * div_count;
         let shadow = scale(8, dpi);
 
         let work = monitor_work_area(parent);
@@ -393,11 +519,11 @@ impl PopupMenu {
                 None,
             )
         }) else {
-            return;
+            return None;
         };
 
         let state = Rc::new(RefCell::new(PopupState::new(
-            popup, effective, dpi, shadow, card_w, card_h, screen_x, screen_y,
+            popup, effective, dpi, shadow, card_w, card_h, item_h, screen_x, screen_y, rows,
         )));
         let state_ptr = Box::into_raw(Box::new(Rc::clone(&state)));
         unsafe { SetWindowLongPtrW(popup, GWLP_USERDATA, state_ptr as isize) };
@@ -419,14 +545,11 @@ impl PopupMenu {
 
         let chosen = state.borrow().selected;
         let _ = unsafe { DestroyWindow(popup) };
-
-        if let Some(id) = chosen {
-            on_select(id);
-        }
+        chosen
     }
 }
 
-fn monitor_work_area(parent: HWND) -> RECT {
+pub fn monitor_work_area(parent: HWND) -> RECT {
     let monitor = unsafe { MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -520,10 +643,13 @@ unsafe extern "system" fn popup_wnd_proc(
                 if vk == VK_DOWN.0 {
                     {
                         let mut s = state.borrow_mut();
-                        s.hovered = Some(match s.hovered {
-                            None => 0,
-                            Some(i) => (i + 1) % ITEM_COUNT,
-                        });
+                        let len = s.rows.len();
+                        if len > 0 {
+                            s.hovered = Some(match s.hovered {
+                                None => 0,
+                                Some(i) => (i + 1) % len,
+                            });
+                        }
                     }
                     unsafe { SetTimer(Some(hwnd), TIMER_HOVER_ANIM, HOVER_FRAME_MS, None) };
                     return LRESULT(0);
@@ -531,10 +657,13 @@ unsafe extern "system" fn popup_wnd_proc(
                 if vk == VK_UP.0 {
                     {
                         let mut s = state.borrow_mut();
-                        s.hovered = Some(match s.hovered {
-                            None => ITEM_COUNT - 1,
-                            Some(i) => (i + ITEM_COUNT - 1) % ITEM_COUNT,
-                        });
+                        let len = s.rows.len();
+                        if len > 0 {
+                            s.hovered = Some(match s.hovered {
+                                None => len - 1,
+                                Some(i) => (i + len - 1) % len,
+                            });
+                        }
                     }
                     unsafe { SetTimer(Some(hwnd), TIMER_HOVER_ANIM, HOVER_FRAME_MS, None) };
                     return LRESULT(0);
@@ -542,7 +671,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 if vk == VK_RETURN.0 {
                     let mut s = state.borrow_mut();
                     if let Some(idx) = s.hovered {
-                        s.selected = Some(ITEMS[idx].id);
+                        s.selected = Some(s.rows[idx].id);
                         s.done = true;
                     }
                     return LRESULT(0);
@@ -604,7 +733,8 @@ unsafe extern "system" fn popup_wnd_proc(
             if let Some(state) = get_state(hwnd) {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                if let Some(idx) = state.borrow().hit_test(x, y) {
+                let hit = state.borrow().hit_test(x, y);
+                if let Some(idx) = hit {
                     let mut s = state.borrow_mut();
                     s.hovered = Some(idx);
                     s.hover_alpha[idx] = 1.0;
@@ -619,7 +749,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 let mut s = state.borrow_mut();
                 if let Some(idx) = s.hit_test(x, y) {
-                    s.selected = Some(ITEMS[idx].id);
+                    s.selected = Some(s.rows[idx].id);
                 }
                 s.done = true;
             }

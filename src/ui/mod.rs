@@ -1,6 +1,7 @@
 pub mod draw;
 pub mod popup_menu;
 pub mod settings_dialog;
+pub mod tab_bar;
 pub mod theme;
 pub mod theme_palette;
 pub mod toolbar;
@@ -23,16 +24,22 @@ use crate::util::to_wide;
 use crate::webview::BrowserWebView;
 use draw::GraphicsCanvas;
 use popup_menu::PopupMenu;
-use theme::{apply_title_bar_dark_mode, resolve_effective_theme, EffectiveTheme, ThemeResources};
+use tab_bar::TabBar;
+use theme::{
+    apply_rounded_window_corners, apply_title_bar_dark_mode, resolve_effective_theme,
+    EffectiveTheme, ThemeResources,
+};
 use theme_palette::palette_for;
 use toolbar::Toolbar;
 
+pub const ID_MENU_NEW_TAB: u32 = 2005;
 pub const ID_MENU_NEW_PRIVATE: u32 = 2001;
 pub const ID_MENU_SETTINGS: u32 = 2002;
 pub const ID_MENU_ABOUT: u32 = 2003;
 pub const ID_MENU_EXIT: u32 = 2004;
 
 pub struct Ui {
+    pub tab_bar: TabBar,
     pub toolbar: Toolbar,
     font: HFONT,
     dpi: u32,
@@ -44,9 +51,11 @@ impl Ui {
         let dpi = window_dpi(parent);
         let font = create_ui_font(dpi);
         let effective = resolve_effective_theme(theme_setting);
+        let tab_bar = TabBar::create(parent, dpi, effective)?;
         let toolbar = Toolbar::create(parent, font, effective)?;
         let theme = ThemeResources::new(effective);
         let ui = Self {
+            tab_bar,
             toolbar,
             font,
             dpi,
@@ -54,6 +63,10 @@ impl Ui {
         };
         ui.apply_to_window(parent);
         Ok(ui)
+    }
+
+    pub fn dpi(&self) -> u32 {
+        self.dpi
     }
 
     pub fn effective_theme(&self) -> EffectiveTheme {
@@ -70,6 +83,8 @@ impl Ui {
     fn apply_to_window(&self, parent: HWND) {
         let dark = self.theme.effective.is_dark();
         apply_title_bar_dark_mode(parent, dark);
+        apply_rounded_window_corners(parent);
+        self.tab_bar.apply_theme(self.theme.effective);
         self.toolbar.apply_theme(self.theme.effective);
     }
 
@@ -108,6 +123,7 @@ impl Ui {
             }
             self.font = new_font;
         }
+        self.tab_bar.update_dpi(new_dpi);
         self.layout(parent, None);
     }
 
@@ -118,23 +134,40 @@ impl Ui {
         }
         let width = (rect.right - rect.left).max(0);
         let height = (rect.bottom - rect.top).max(0);
-        let toolbar_height = self.toolbar.layout(width, self.dpi);
+        let tab_bar_height = self.tab_bar.layout(0, width, self.dpi);
+        let toolbar_height = self.toolbar.layout(tab_bar_height, width, self.dpi);
+        let chrome_height = tab_bar_height + toolbar_height;
         if let Some(wv) = webview {
-            wv.set_bounds(0, toolbar_height, width, height.max(toolbar_height));
+            wv.set_bounds(0, chrome_height, width, height.max(chrome_height));
         }
     }
 
-    /// Opens the custom candy popup menu below the Menu button and posts `WM_COMMAND` on selection.
-    pub fn show_menu(&self, parent: HWND) {
-        let anchor = self.toolbar.menu_button_screen_rect();
-        PopupMenu::show(parent, anchor, self.theme.effective, self.dpi, |cmd_id| {
+    pub fn webview_bounds(&self, parent: HWND) -> RECT {
+        let mut rect = RECT::default();
+        let _ = unsafe { GetClientRect(parent, &mut rect) };
+        let width = (rect.right - rect.left).max(0);
+        let height = (rect.bottom - rect.top).max(0);
+        let tab_h = (tab_bar::TAB_BAR_HEIGHT * self.dpi as i32) / 96;
+        let toolbar_h = (56 * self.dpi as i32) / 96;
+        let chrome_height = tab_h + toolbar_h;
+        RECT {
+            left: 0,
+            top: chrome_height,
+            right: width,
+            bottom: height.max(chrome_height),
+        }
+    }
+
+    /// Opens the custom candy popup menu below `anchor` and posts `WM_COMMAND` on selection.
+    pub fn show_menu_with(parent: HWND, anchor: RECT, effective: EffectiveTheme, dpi: u32) {
+        PopupMenu::show(parent, anchor, effective, dpi, |cmd_id| {
             let _ = unsafe {
                 PostMessageW(Some(parent), WM_COMMAND, WPARAM(cmd_id as usize), LPARAM(0))
             };
         });
     }
 
-    pub fn show_about(&self, parent: HWND) {
+    pub fn show_about(parent: HWND) {
         let title = to_wide("About Myna");
         let body = to_wide(&format!(
             "Myna {}\nA lightweight web browser written in Rust.",
@@ -168,7 +201,7 @@ pub fn window_dpi(hwnd: HWND) -> u32 {
     }
 }
 
-fn create_ui_font(dpi: u32) -> HFONT {
+pub fn create_ui_font(dpi: u32) -> HFONT {
     // 10pt typographic height scaled by DPI; prefer Segoe UI Variable Text on Win11.
     let height = -((15 * dpi as i32) / 96);
     let face_name = if has_font_family("Segoe UI Variable Text") {

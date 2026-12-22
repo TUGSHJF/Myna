@@ -38,6 +38,13 @@ cargo run
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl+L` | Focus address bar and select all |
+| `Ctrl+T` | Open a new tab (homepage) |
+| `Ctrl+W` | Close active tab (closes window on last tab) |
+| `Ctrl+Tab` | Switch to next tab |
+| `Ctrl+Shift+Tab` | Switch to previous tab |
+| `Ctrl+1` .. `Ctrl+8` | Switch to tab 1..8 |
+| `Ctrl+9` | Switch to last tab |
+| `Middle-click` (tab) | Close clicked tab |
 | `Ctrl+R` / `F5` | Reload current page |
 | `Alt+Left` | Go back |
 | `Alt+Right` | Go forward |
@@ -46,5 +53,5 @@ cargo run
 
 ## Version & License
 
-- Current version: `0.4.3`
+- Current version: `0.5.5`
 - License: MIT

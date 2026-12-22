@@ -23,7 +23,7 @@ use webview2_com::{
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_F5, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT,
+    GetKeyState, VK_CONTROL, VK_F5, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT, VK_TAB,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,6 +57,11 @@ pub enum Shortcut {
     Back,
     Forward,
     NewPrivateWindow,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    SelectTab(usize),
     #[cfg(debug_assertions)]
     OpenDevTools,
 }
@@ -530,6 +535,26 @@ impl BrowserWebView {
                 } else if ctrl && shift && !alt && vkey == u32::from(b'N') {
                     let _ = unsafe { args.SetHandled(true) };
                     on_shortcut(Shortcut::NewPrivateWindow);
+                } else if ctrl && !shift && !alt && vkey == u32::from(b'T') {
+                    let _ = unsafe { args.SetHandled(true) };
+                    on_shortcut(Shortcut::NewTab);
+                } else if ctrl && !shift && !alt && vkey == u32::from(b'W') {
+                    let _ = unsafe { args.SetHandled(true) };
+                    on_shortcut(Shortcut::CloseTab);
+                } else if ctrl && !alt && vkey == u32::from(VK_TAB.0) {
+                    let _ = unsafe { args.SetHandled(true) };
+                    if shift {
+                        on_shortcut(Shortcut::PrevTab);
+                    } else {
+                        on_shortcut(Shortcut::NextTab);
+                    }
+                } else if ctrl
+                    && !shift
+                    && !alt
+                    && (u32::from(b'1')..=u32::from(b'9')).contains(&vkey)
+                {
+                    let _ = unsafe { args.SetHandled(true) };
+                    on_shortcut(Shortcut::SelectTab((vkey - u32::from(b'1')) as usize));
                 } else {
                     #[cfg(debug_assertions)]
                     {
@@ -663,7 +688,6 @@ impl BrowserWebView {
         }
     }
 
-    #[allow(dead_code)]
     pub fn set_visible(&self, visible: bool) {
         self.inner.visible.set(visible);
         if let Some(controller) = self.inner.controller.borrow().as_ref() {

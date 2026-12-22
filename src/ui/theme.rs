@@ -2,12 +2,18 @@ use std::ffi::c_void;
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, InvalidateRect, SetBkColor, SetTextColor, HBRUSH, HDC,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Controls::SetWindowTheme;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+};
 
 use crate::config::Theme;
 use crate::ui::theme_palette::{argb_to_colorref, palette_for};
@@ -131,8 +137,32 @@ pub fn apply_title_bar_dark_mode(hwnd: HWND, dark: bool) {
         )
     };
     let _ = unsafe { InvalidateRect(Some(hwnd), None, true) };
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
 }
 
+pub fn apply_rounded_window_corners(hwnd: HWND) {
+    let pref = DWMWCP_ROUND;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    };
+}
+
+#[allow(dead_code)]
 pub fn apply_control_dark_mode(hwnd: HWND, dark: bool) {
     let theme_name = if dark {
         w!("DarkMode_Explorer")
@@ -141,4 +171,15 @@ pub fn apply_control_dark_mode(hwnd: HWND, dark: bool) {
     };
     let _ = unsafe { SetWindowTheme(hwnd, theme_name, None) };
     let _ = unsafe { InvalidateRect(Some(hwnd), None, true) };
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
 }

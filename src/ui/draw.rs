@@ -4,11 +4,11 @@ use anyhow::{bail, Result};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::GdiPlus::{
-    DashCapRound, FillModeAlternate, FontStyleRegular, GdipAddPathArc, GdipAddPathLine,
-    GdipAddPathRectangle, GdipClosePathFigure, GdipCreateBitmapFromScan0, GdipCreateFont,
-    GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreateLineBrush, GdipCreatePath,
-    GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
-    GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
+    DashCapRound, FillModeAlternate, FontStyleBold, FontStyleRegular, GdipAddPathArc,
+    GdipAddPathLine, GdipAddPathRectangle, GdipClosePathFigure, GdipCreateBitmapFromScan0,
+    GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreateLineBrush,
+    GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush,
+    GdipDeleteFont, GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
     GdipDeleteStringFormat, GdipDisposeImage, GdipDrawEllipse, GdipDrawLine, GdipDrawPath,
     GdipDrawString, GdipFillPath, GdipGetImageGraphicsContext, GdipSetLinePresetBlend,
     GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetSmoothingMode, GdipSetStringFormatAlign,
@@ -38,10 +38,12 @@ pub enum Glyph {
     Gear,
     Info,
     Power,
-    #[allow(dead_code)]
     Plus,
-    #[allow(dead_code)]
     Close,
+    Minimize,
+    Maximize,
+    Restore,
+    ChevronDown,
 }
 
 /// Process-lifetime guard for GDI+ startup and shutdown.
@@ -187,31 +189,59 @@ impl GraphicsCanvas {
         }
     }
 
-    pub fn draw_text(&self, text: &str, [x, y, w, h]: [f32; 4], font_px: f32, color: u32) {
+    pub fn draw_text(&self, text: &str, rect: [f32; 4], font_px: f32, color: u32) {
+        self.draw_text_styled(text, rect, font_px, color, false, false);
+    }
+
+    pub fn draw_text_styled(
+        &self,
+        text: &str,
+        [x, y, w, h]: [f32; 4],
+        font_px: f32,
+        color: u32,
+        bold: bool,
+        centered: bool,
+    ) {
         if text.is_empty() || w <= 0.0 || h <= 0.0 || (color >> 24) == 0 {
             return;
         }
         let mut family: *mut GpFontFamily = ptr::null_mut();
-        if unsafe { GdipCreateFontFamilyFromName(w!("Segoe UI"), ptr::null_mut(), &mut family) }
-            != GdipOk
-            || family.is_null()
+        if (unsafe {
+            GdipCreateFontFamilyFromName(w!("Segoe UI Variable Text"), ptr::null_mut(), &mut family)
+        } != GdipOk
+            || family.is_null())
+            && (unsafe {
+                GdipCreateFontFamilyFromName(w!("Segoe UI"), ptr::null_mut(), &mut family)
+            } != GdipOk
+                || family.is_null())
         {
             return;
         }
+
+        let style = if bold {
+            FontStyleBold.0
+        } else {
+            FontStyleRegular.0
+        };
+        let align = if centered {
+            StringAlignmentCenter
+        } else {
+            StringAlignmentNear
+        };
 
         let mut font: *mut GpFont = ptr::null_mut();
         let mut fmt: *mut GpStringFormat = ptr::null_mut();
         let mut brush: *mut GpSolidFill = ptr::null_mut();
 
         unsafe {
-            if GdipCreateFont(family, font_px, FontStyleRegular.0, UnitPixel, &mut font) == GdipOk
+            if GdipCreateFont(family, font_px, style, UnitPixel, &mut font) == GdipOk
                 && !font.is_null()
                 && GdipCreateStringFormat(0, 0, &mut fmt) == GdipOk
                 && !fmt.is_null()
                 && GdipCreateSolidFill(color, &mut brush) == GdipOk
                 && !brush.is_null()
             {
-                GdipSetStringFormatAlign(fmt, StringAlignmentNear);
+                GdipSetStringFormatAlign(fmt, align);
                 GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
                 let wide = to_wide(text);
                 let layout = RectF {
@@ -555,6 +585,39 @@ fn draw_glyph_gfx(gfx: *mut GpGraphics, glyph: Glyph, x: f32, y: f32, size: f32,
             Glyph::Plus => {
                 GdipDrawLine(gfx, pen, cx, y + s * 0.22, cx, y + s * 0.78);
                 GdipDrawLine(gfx, pen, x + s * 0.22, cy, x + s * 0.78, cy);
+            }
+            Glyph::Minimize => {
+                GdipDrawLine(gfx, pen, x + s * 0.16, cy, x + s * 0.84, cy);
+            }
+            Glyph::Maximize => {
+                rounded_rect_stroke_gfx(
+                    gfx,
+                    [x + s * 0.16, y + s * 0.16, s * 0.68, s * 0.68],
+                    s * 0.08,
+                    color,
+                    stroke,
+                );
+            }
+            Glyph::Restore => {
+                rounded_rect_stroke_gfx(
+                    gfx,
+                    [x + s * 0.14, y + s * 0.30, s * 0.56, s * 0.56],
+                    s * 0.06,
+                    color,
+                    stroke,
+                );
+                let bx1 = x + s * 0.30;
+                let by1 = y + s * 0.14;
+                let bx2 = x + s * 0.86;
+                let by2 = y + s * 0.70;
+                GdipDrawLine(gfx, pen, bx1, by1 + s * 0.16, bx1, by1);
+                GdipDrawLine(gfx, pen, bx1, by1, bx2, by1);
+                GdipDrawLine(gfx, pen, bx2, by1, bx2, by2);
+                GdipDrawLine(gfx, pen, bx2 - s * 0.16, by2, bx2, by2);
+            }
+            Glyph::ChevronDown => {
+                GdipDrawLine(gfx, pen, x + s * 0.22, y + s * 0.36, cx, y + s * 0.64);
+                GdipDrawLine(gfx, pen, cx, y + s * 0.64, x + s * 0.78, y + s * 0.36);
             }
         }
         GdipDeletePen(pen);

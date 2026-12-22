@@ -7,8 +7,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkColor,
-    SetTextColor, HBRUSH, HDC, HFONT, PAINTSTRUCT, SRCCOPY,
+    CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, InvalidateRect, ScreenToClient,
+    SelectObject, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
@@ -18,12 +18,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, GetWindowLongPtrW, KillTimer,
-    LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetTimer,
-    SetWindowLongPtrW, GWLP_USERDATA, HMENU, IDC_ARROW, WM_APP, WM_CHAR, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, GetWindowLongPtrW, IsZoomed,
+    KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetTimer,
+    SetWindowLongPtrW, GWLP_USERDATA, HMENU, HTCLIENT, HTTRANSPARENT, IDC_ARROW, WM_APP, WM_CHAR,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SETFONT,
+    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::ui::draw::{Glyph, GraphicsCanvas};
@@ -39,7 +39,6 @@ pub const ID_BTN_HOME: u16 = 1004;
 pub const ID_BTN_STOP: u16 = 1005;
 pub const ID_EDIT_ADDRESS: u16 = 1006;
 pub const ID_BTN_MENU: u16 = 1007;
-pub const ID_BTN_PRIVATE: u16 = 1008;
 
 pub const WM_APP_NAVIGATE: u32 = WM_APP + 1;
 pub const WM_APP_FOCUS_ADDRESS: u32 = WM_APP + 2;
@@ -52,7 +51,7 @@ const HOVER_STEP: f32 = 16.0 / 120.0;
 
 static REGISTER_TOOLBAR_CLASS: Once = Once::new();
 
-const BUTTON_COUNT: usize = 7;
+const BUTTON_COUNT: usize = 6;
 
 #[derive(Clone, Copy)]
 struct ButtonItem {
@@ -128,13 +127,6 @@ impl ToolbarState {
                 is_accent: false,
                 rect: [0.0; 4],
                 enabled: false,
-            },
-            ButtonItem {
-                id: ID_BTN_PRIVATE,
-                glyph: Glyph::Shield,
-                is_accent: true,
-                rect: [0.0; 4],
-                enabled: true,
             },
             ButtonItem {
                 id: ID_BTN_MENU,
@@ -221,22 +213,14 @@ impl ToolbarState {
             bx += btn_size + nav_gap;
         }
 
-        // Right actions island: 8px horizontal / 6px vertical padding, Priv (34x34) + 6px + Menu (34x34).
-        let act_pad_x = scale(8, dpi);
-        let act_gap = scale(6, dpi);
-        let act_w = act_pad_x * 2 + btn_size * 2 + act_gap;
+        // Right actions island: compact single Menu button (34x34 + 6px horizontal padding).
+        let act_pad_x = scale(6, dpi);
+        let act_w = act_pad_x * 2 + btn_size;
         let min_pill_w = scale(200, dpi);
         let act_x = (client_width - pad_x - act_w).max(nav_x + nav_w + island_gap * 2 + min_pill_w);
         self.actions_island_rect = [act_x as f32, pad_top as f32, act_w as f32, island_h as f32];
-        let priv_x = act_x + act_pad_x;
-        let menu_x = priv_x + btn_size + act_gap;
+        let menu_x = act_x + act_pad_x;
         self.buttons[5].rect = [
-            priv_x as f32,
-            btn_y as f32,
-            btn_size as f32,
-            btn_size as f32,
-        ];
-        self.buttons[6].rect = [
             menu_x as f32,
             btn_y as f32,
             btn_size as f32,
@@ -594,10 +578,10 @@ impl Toolbar {
         }
     }
 
-    /// Positions the floating-island toolbar and returns its height in pixels.
-    pub fn layout(&self, client_width: i32, dpi: u32) -> i32 {
+    /// Positions the floating-island toolbar at vertical offset `y` and returns its height in pixels.
+    pub fn layout(&self, y: i32, client_width: i32, dpi: u32) -> i32 {
         let toolbar_height = self.state.borrow_mut().update_layout(client_width, dpi);
-        let _ = unsafe { MoveWindow(self.hwnd, 0, 0, client_width.max(0), toolbar_height, true) };
+        let _ = unsafe { MoveWindow(self.hwnd, 0, y, client_width.max(0), toolbar_height, true) };
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         toolbar_height
     }
@@ -639,7 +623,7 @@ impl Toolbar {
 
     /// Returns the screen rectangle of the `☰` Menu button.
     pub fn menu_button_screen_rect(&self) -> RECT {
-        let [bx, by, bw, bh] = self.state.borrow().buttons[6].rect;
+        let [bx, by, bw, bh] = self.state.borrow().buttons[5].rect;
         let mut tl = POINT {
             x: bx.round() as i32,
             y: by.round() as i32,
@@ -704,6 +688,24 @@ unsafe extern "system" fn toolbar_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_NCHITTEST => {
+            if let Some(state) = get_state(hwnd) {
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+                    let s = state.borrow();
+                    let edge = scale(5, s.dpi);
+                    if !unsafe { IsZoomed(s.main_hwnd) }.as_bool()
+                        && (pt.x < edge || pt.x >= s.width - edge)
+                    {
+                        return LRESULT(HTTRANSPARENT as isize);
+                    }
+                }
+                return LRESULT(HTCLIENT as isize);
+            }
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
