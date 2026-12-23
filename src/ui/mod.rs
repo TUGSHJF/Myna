@@ -8,6 +8,7 @@ pub mod tab_bar;
 pub mod theme;
 pub mod theme_palette;
 pub mod toolbar;
+pub mod update_dialog;
 
 use anyhow::Result;
 use windows::core::PCWSTR;

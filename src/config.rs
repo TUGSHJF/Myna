@@ -8,6 +8,10 @@ pub const DEFAULT_HOMEPAGE: &str = "https://duckduckgo.com";
 pub const DEFAULT_SEARCH_ENGINE: &str = "duckduckgo";
 pub const DEFAULT_DOH_RESOLVER: &str = "https://cloudflare-dns.com/dns-query";
 
+pub fn default_check_updates() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickLink {
     pub title: String,
@@ -77,6 +81,8 @@ pub struct Config {
     pub search_engine: String,
     pub theme: Theme,
     pub private_window_default: bool,
+    #[serde(default = "default_check_updates")]
+    pub check_updates: bool,
     #[serde(default = "default_newtab_links")]
     pub newtab_links: Vec<QuickLink>,
     pub phase2: Phase2Config,
@@ -89,6 +95,7 @@ impl Default for Config {
             search_engine: DEFAULT_SEARCH_ENGINE.to_string(),
             theme: Theme::System,
             private_window_default: false,
+            check_updates: default_check_updates(),
             newtab_links: default_newtab_links(),
             phase2: Phase2Config::default(),
         }
@@ -166,6 +173,7 @@ mod tests {
         assert_eq!(cfg.search_engine, DEFAULT_SEARCH_ENGINE);
         assert_eq!(cfg.theme, Theme::System);
         assert!(!cfg.private_window_default);
+        assert!(cfg.check_updates);
         assert_eq!(cfg.newtab_links.len(), 6);
         assert!(cfg.phase2.adblock);
         assert!(!cfg.phase2.doh);
@@ -180,6 +188,7 @@ mod tests {
         assert_eq!(value["search_engine"], "duckduckgo");
         assert_eq!(value["theme"], "system");
         assert_eq!(value["private_window_default"], false);
+        assert_eq!(value["check_updates"], true);
         assert_eq!(value["newtab_links"].as_array().map(|a| a.len()), Some(6));
         assert_eq!(value["phase2"]["adblock"], false);
         assert_eq!(value["phase2"]["doh"], false);

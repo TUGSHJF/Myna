@@ -1,15 +1,16 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Once;
 
 use anyhow::Result;
 use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LRESULT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, HDC};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GetAncestor, GetMessageW, IsIconic, IsWindow, MessageBoxW,
-    TranslateMessage, GA_ROOT, MB_ICONERROR, MB_OK, MSG, SW_SHOWNORMAL,
+    PostMessageW, TranslateMessage, GA_ROOT, MB_ICONERROR, MB_OK, MSG, SW_SHOWNORMAL, WM_APP,
 };
 
 use crate::config::{webview_user_data_dir, Config, Theme};
@@ -30,10 +31,12 @@ use crate::ui::toolbar::{
     ID_BTN_BACK, ID_BTN_EXTENSIONS, ID_BTN_FORWARD, ID_BTN_HOME, ID_BTN_MENU, ID_BTN_PINNED_BASE,
     ID_BTN_PINNED_CTX_BASE, ID_BTN_PINNED_OVERFLOW, ID_BTN_RELOAD, ID_BTN_STOP, MAX_PINNED_SLOTS,
 };
+use crate::ui::update_dialog::{show_update_dialog, UpdateDialogAction};
 use crate::ui::{
     Ui, ID_MENU_ABOUT, ID_MENU_EXIT, ID_MENU_EXTENSIONS, ID_MENU_NEW_PRIVATE, ID_MENU_NEW_TAB,
     ID_MENU_SETTINGS,
 };
+use crate::updater::{check_for_updates, AvailableUpdate};
 use crate::util::{is_newtab_url, resolve_navigation_target, set_window_text, to_wide, NEWTAB_URL};
 use crate::webview::{
     BrowserWebView, EnvironmentExtensions, NavigationState, PreferredColorScheme, Shortcut,
@@ -53,6 +56,9 @@ pub const ID_ACCEL_NEXT_TAB: u16 = 3009;
 pub const ID_ACCEL_PREV_TAB: u16 = 3010;
 pub const ID_ACCEL_TAB_BASE: u16 = 3011; // 3011..=3019 for Ctrl+1..=Ctrl+9
 pub const ID_ACCEL_EXTENSIONS: u16 = 3020;
+pub const WM_APP_UPDATE_AVAILABLE: u32 = WM_APP + 20;
+
+static STARTUP_UPDATE_CHECK_ONCE: Once = Once::new();
 
 pub struct Tab {
     pub id: u64,
@@ -294,6 +300,46 @@ impl App {
             if let Some(tab) = tabs.iter().find(|t| t.id == tab_id) {
                 tab.webview.set_visible(false);
             }
+        }
+        self.trigger_startup_update_check();
+    }
+
+    fn trigger_startup_update_check(&self) {
+        if !self.config.borrow().check_updates {
+            return;
+        }
+        let raw_hwnd = self.hwnd.0 as usize;
+        STARTUP_UPDATE_CHECK_ONCE.call_once(move || {
+            std::thread::spawn(move || {
+                if let Some(available) = check_for_updates() {
+                    let target = HWND(raw_hwnd as *mut core::ffi::c_void);
+                    let ptr = Box::into_raw(Box::new(available)) as isize;
+                    if unsafe {
+                        PostMessageW(
+                            Some(target),
+                            WM_APP_UPDATE_AVAILABLE,
+                            WPARAM(0),
+                            LPARAM(ptr),
+                        )
+                    }
+                    .is_err()
+                    {
+                        drop(unsafe { Box::from_raw(ptr as *mut AvailableUpdate) });
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn on_update_available(&self, update: AvailableUpdate) {
+        let effective = self.ui.borrow().effective_theme();
+        if show_update_dialog(self.hwnd, &update, effective) == UpdateDialogAction::Restart {
+            let _ = update.restart(|ctx| {
+                ctx.before_exit(|| {
+                    self.close();
+                    let _ = unsafe { DestroyWindow(self.hwnd) };
+                });
+            });
         }
     }
 

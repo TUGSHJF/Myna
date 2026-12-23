@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.6.5 — Milestone H
+- Automatic update checks via `shipup` (`0.5.1`, blocking mode): added `src/updater.rs` (10s timeout against `https://github.com/TUGSHJF/Myna/releases/latest/download/latest.json`, silent on network errors/up-to-date), background single-run startup check after window + WebView2 initialize (`WM_APP_UPDATE_AVAILABLE`), Candy modal `Update Available` dialog (`src/ui/update_dialog.rs`) with release notes, download/install progress bar, inline retry on error, and `restart_with` cleanup, plus `"Check for updates on startup"` (`check_updates`) checkbox in Settings.
+
 ## 0.6.4 — Milestone G.5
 - Empty address bar display on New Tab (`myna://newtab`): `App::format_address_display` maps `myna://newtab` / `about:newtab` to `""` in the toolbar `EDIT` control while keeping the `"Search or type URL..."` `EM_SETCUEBANNER` placeholder visible and preserving `Tab.url` as `"myna://newtab"` internally across startup, `Ctrl+T`, `Ctrl+L`, tab switching, InPrivate windows, and Back navigation.
 

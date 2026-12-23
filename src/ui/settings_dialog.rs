@@ -53,6 +53,7 @@ enum HitTarget {
     SearchPicker,
     CustomPill,
     ThemePicker,
+    CheckUpdates,
     CancelBtn,
     SaveBtn,
 }
@@ -63,6 +64,7 @@ enum FocusTarget {
     SearchPicker,
     CustomUrl,
     ThemePicker,
+    CheckUpdates,
     CancelBtn,
     SaveBtn,
 }
@@ -84,6 +86,8 @@ struct DialogLayout {
     error_rect: [f32; 4],
     theme_label_rect: [f32; 4],
     theme_pill: [f32; 4],
+    check_updates_row: [f32; 4],
+    check_updates_box: [f32; 4],
     cancel_rect: [f32; 4],
     save_rect: [f32; 4],
 }
@@ -100,6 +104,7 @@ struct DialogState {
     base_config: Config,
     search_idx: usize,
     theme_idx: usize,
+    check_updates: bool,
     layout: DialogLayout,
     hovered: Option<HitTarget>,
     pressed: Option<HitTarget>,
@@ -319,6 +324,57 @@ impl DialogState {
             dpi_scale,
         );
 
+        // Field 5: Check for updates on startup checkbox
+        let chk_focused = self.focused == FocusTarget::CheckUpdates
+            || self.hovered == Some(HitTarget::CheckUpdates);
+        let [cbx, cby, cbw, cbh] = self.layout.check_updates_box;
+        let chk_radius = 6.0 * dpi_scale;
+        if self.check_updates {
+            canvas.rounded_rect_fill(
+                self.layout.check_updates_box,
+                chk_radius,
+                &palette.accent_gradient,
+            );
+            let ck = 12.0 * dpi_scale;
+            canvas.draw_glyph(
+                Glyph::Check,
+                cbx + (cbw - ck) * 0.5,
+                cby + (cbh - ck) * 0.5,
+                ck,
+                palette.icon_on_accent,
+            );
+        } else {
+            canvas.rounded_rect_fill(
+                self.layout.check_updates_box,
+                chk_radius,
+                &[palette.address_bg],
+            );
+            canvas.rounded_rect_stroke(
+                self.layout.check_updates_box,
+                chk_radius,
+                if chk_focused {
+                    palette.address_focus_border
+                } else {
+                    palette.pill_border
+                },
+                1.25 * dpi_scale,
+            );
+        }
+        let [rx, ry, rw, rh] = self.layout.check_updates_row;
+        let lbl_x = cbx + cbw + 10.0 * dpi_scale;
+        canvas.draw_text_styled(
+            "Check for updates on startup",
+            [lbl_x, ry, (rx + rw - lbl_x).max(40.0), rh],
+            13.0 * dpi_scale,
+            if chk_focused {
+                text_color
+            } else {
+                palette.text_muted
+            },
+            false,
+            false,
+        );
+
         // Footer Cancel button
         let cancel_hovered = self.hovered == Some(HitTarget::CancelBtn);
         let cancel_pressed = self.pressed == Some(HitTarget::CancelBtn) && cancel_hovered;
@@ -385,6 +441,7 @@ impl DialogState {
             (HitTarget::SearchPicker, self.layout.search_pill),
             (HitTarget::CustomPill, self.layout.custom_pill),
             (HitTarget::ThemePicker, self.layout.theme_pill),
+            (HitTarget::CheckUpdates, self.layout.check_updates_row),
             (HitTarget::CancelBtn, self.layout.cancel_rect),
             (HitTarget::SaveBtn, self.layout.save_rect),
         ];
@@ -602,6 +659,7 @@ pub fn show_settings_dialog(
         base_config: current.clone(),
         search_idx,
         theme_idx,
+        check_updates: current.check_updates,
         layout,
         hovered: None,
         pressed: None,
@@ -686,8 +744,17 @@ fn handle_dialog_key(state: &Rc<RefCell<DialogState>>, vk: u16) -> bool {
                 open_search_picker(state);
                 return true;
             }
-            FocusTarget::ThemePicker => {
+            FocusTarget::ThemePicker if vk == VK_DOWN.0 => {
                 open_theme_picker(state);
+                return true;
+            }
+            FocusTarget::CheckUpdates if vk == VK_SPACE.0 => {
+                let dlg = {
+                    let mut s = state.borrow_mut();
+                    s.check_updates = !s.check_updates;
+                    s.dlg
+                };
+                let _ = unsafe { InvalidateRect(Some(dlg), None, false) };
                 return true;
             }
             FocusTarget::CancelBtn if vk == VK_SPACE.0 => {
@@ -802,7 +869,7 @@ fn open_theme_picker(state: &Rc<RefCell<DialogState>>) {
 }
 
 fn handle_save(state: &Rc<RefCell<DialogState>>) {
-    let (dlg, home_edit, custom_edit, search_idx, theme_idx, mut cfg) = {
+    let (dlg, home_edit, custom_edit, search_idx, theme_idx, check_updates, mut cfg) = {
         let s = state.borrow();
         (
             s.dlg,
@@ -810,6 +877,7 @@ fn handle_save(state: &Rc<RefCell<DialogState>>) {
             s.custom_search_edit,
             s.search_idx,
             s.theme_idx,
+            s.check_updates,
             s.base_config.clone(),
         )
     };
@@ -845,6 +913,7 @@ fn handle_save(state: &Rc<RefCell<DialogState>>) {
     cfg.homepage = homepage;
     cfg.search_engine = search_engine;
     cfg.theme = theme;
+    cfg.check_updates = check_updates;
 
     {
         let mut s = state.borrow_mut();
@@ -857,7 +926,7 @@ fn handle_save(state: &Rc<RefCell<DialogState>>) {
 
 fn compute_dialog_layout(dpi: u32) -> DialogLayout {
     let width = scale(460, dpi);
-    let height = scale(396, dpi);
+    let height = scale(436, dpi);
     let margin = scale(16, dpi) as f32;
     let content_w = width as f32 - margin * 2.0;
 
@@ -899,6 +968,12 @@ fn compute_dialog_layout(dpi: u32) -> DialogLayout {
     let theme_label_rect = [margin, y, content_w, label_h];
     y += label_h + label_gap;
     let theme_pill = [margin, y, content_w, pill_h];
+    y += pill_h + scale(14, dpi) as f32;
+
+    let chk_row_h = scale(24, dpi) as f32;
+    let chk_size = scale(20, dpi) as f32;
+    let check_updates_row = [margin, y, content_w, chk_row_h];
+    let check_updates_box = [margin, y + (chk_row_h - chk_size) * 0.5, chk_size, chk_size];
 
     let footer_h = scale(56, dpi) as f32;
     let btn_w = scale(96, dpi) as f32;
@@ -924,6 +999,8 @@ fn compute_dialog_layout(dpi: u32) -> DialogLayout {
         error_rect,
         theme_label_rect,
         theme_pill,
+        check_updates_row,
+        check_updates_box,
         cancel_rect: [cancel_x, btn_y, btn_w, btn_h],
         save_rect: [save_x, btn_y, btn_w, btn_h],
     }
@@ -963,6 +1040,7 @@ fn next_focus_target(current: FocusTarget, custom_enabled: bool, backward: bool)
         order.push(FocusTarget::CustomUrl);
     }
     order.push(FocusTarget::ThemePicker);
+    order.push(FocusTarget::CheckUpdates);
     order.push(FocusTarget::CancelBtn);
     order.push(FocusTarget::SaveBtn);
 
@@ -1138,6 +1216,14 @@ unsafe extern "system" fn dialog_wnd_proc(
                         HitTarget::SaveBtn => handle_save(&state),
                         HitTarget::SearchPicker => open_search_picker(&state),
                         HitTarget::ThemePicker => open_theme_picker(&state),
+                        HitTarget::CheckUpdates => {
+                            {
+                                let mut s = state.borrow_mut();
+                                s.check_updates = !s.check_updates;
+                                s.focused = FocusTarget::CheckUpdates;
+                            }
+                            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                        }
                         HitTarget::HomepagePill | HitTarget::CustomPill => {}
                     }
                 }

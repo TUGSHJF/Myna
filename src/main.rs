@@ -6,6 +6,7 @@ mod error_page;
 mod extensions;
 mod newtab;
 mod ui;
+mod updater;
 mod util;
 mod webview;
 
@@ -47,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use app::{
     App, ID_ACCEL_BACK, ID_ACCEL_CLOSE_TAB, ID_ACCEL_FOCUS_ADDRESS, ID_ACCEL_FORWARD,
     ID_ACCEL_NEW_PRIVATE, ID_ACCEL_NEW_TAB, ID_ACCEL_NEXT_TAB, ID_ACCEL_PREV_TAB, ID_ACCEL_RELOAD,
-    ID_ACCEL_TAB_BASE,
+    ID_ACCEL_TAB_BASE, WM_APP_UPDATE_AVAILABLE,
 };
 use config::Config;
 use ui::draw::GdiPlusGuard;
@@ -539,6 +540,15 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_TAB_NEW => {
             if let Some(app) = get_app(hwnd) {
                 app.new_homepage_tab();
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_AVAILABLE => {
+            if lparam.0 != 0 {
+                let update = *unsafe { Box::from_raw(lparam.0 as *mut updater::AvailableUpdate) };
+                if let Some(app) = get_app(hwnd) {
+                    app.on_update_available(update);
+                }
             }
             LRESULT(0)
         }
