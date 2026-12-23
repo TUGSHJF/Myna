@@ -3,8 +3,8 @@ use std::ffi::c_void;
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, InvalidateRect, SetBkColor, SetTextColor, HBRUSH, HDC,
@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    IsZoomed, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 use crate::config::Theme;
@@ -150,8 +150,12 @@ pub fn apply_title_bar_dark_mode(hwnd: HWND, dark: bool) {
     };
 }
 
-pub fn apply_rounded_window_corners(hwnd: HWND) {
-    let pref = DWMWCP_ROUND;
+pub fn apply_window_dwm_frame(hwnd: HWND, rounded: bool) {
+    let pref = if rounded {
+        DWMWCP_ROUND
+    } else {
+        DWMWCP_DONOTROUND
+    };
     let _ = unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -160,6 +164,20 @@ pub fn apply_rounded_window_corners(hwnd: HWND) {
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         )
     };
+    let border_none = DWMWA_COLOR_NONE;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_none as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+}
+
+pub fn apply_rounded_window_corners(hwnd: HWND) {
+    let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+    apply_window_dwm_frame(hwnd, !zoomed);
 }
 
 #[allow(dead_code)]

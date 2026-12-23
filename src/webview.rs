@@ -1,12 +1,13 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::{anyhow, Result};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions, ICoreWebView2_13,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2BrowserExtension,
+    ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment10,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2Profile7, ICoreWebView2_13,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PREFERRED_COLOR_SCHEME,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
@@ -14,17 +15,23 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, CoreWebView2EnvironmentOptions,
+    take_pwstr, AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler,
+    BrowserExtensionRemoveCompletedHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    DocumentTitleChangedEventHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
+    ProfileGetBrowserExtensionsCompletedHandler, SourceChangedEventHandler,
     WebMessageReceivedEventHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_F5, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT, VK_TAB,
+    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_F5, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT, VK_TAB,
 };
+
+use crate::extensions::{apply_synced_id, resolve_extension_dir, ExtensionEntry};
+use crate::util::NEWTAB_URL;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NavigationState {
@@ -62,9 +69,13 @@ pub enum Shortcut {
     NextTab,
     PrevTab,
     SelectTab(usize),
+    OpenExtensions,
+    Escape,
     #[cfg(debug_assertions)]
     OpenDevTools,
 }
+
+pub type StartupExtensionSync = (Vec<ExtensionEntry>, Rc<dyn Fn(Vec<ExtensionEntry>)>);
 
 pub struct WebViewCallbacks {
     pub on_ready: Rc<dyn Fn()>,
@@ -76,6 +87,8 @@ pub struct WebViewCallbacks {
     pub on_web_message: Rc<dyn Fn(String)>,
     pub on_focus_address_bar: Rc<dyn Fn()>,
     pub on_shortcut: Rc<dyn Fn(Shortcut)>,
+    pub on_got_focus: Option<Rc<dyn Fn()>>,
+    pub on_lost_focus: Option<Rc<dyn Fn()>>,
 }
 
 #[derive(Default)]
@@ -88,20 +101,51 @@ struct EventTokens {
     new_window_requested: Option<i64>,
     web_message_received: Option<i64>,
     accelerator_key_pressed: Option<i64>,
+    got_focus: Option<i64>,
+    lost_focus: Option<i64>,
 }
 
 struct Inner {
     parent: HWND,
+    environment: RefCell<Option<ICoreWebView2Environment>>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     webview: RefCell<Option<ICoreWebView2>>,
     tokens: RefCell<EventTokens>,
     state: Cell<NavigationState>,
     pending_url: RefCell<Option<String>>,
+    pending_newtab_html: RefCell<Option<String>>,
     navigating_urls: RefCell<HashMap<u64, String>>,
+    known_newtab_data_uris: RefCell<HashSet<String>>,
     showing_error_for: RefCell<Option<String>>,
+    showing_newtab: Cell<bool>,
     bounds: Cell<RECT>,
     visible: Cell<bool>,
     color_scheme: Cell<PreferredColorScheme>,
+}
+
+impl Inner {
+    fn map_display_url(&self, raw_url: &str) -> Option<String> {
+        if raw_url.is_empty() {
+            return None;
+        }
+        let is_known_newtab =
+            raw_url == "about:blank" || self.known_newtab_data_uris.borrow().contains(raw_url);
+        if is_known_newtab {
+            if self.showing_error_for.borrow().is_none() {
+                self.showing_newtab.set(true);
+                return Some(NEWTAB_URL.to_string());
+            }
+            return None;
+        }
+        if raw_url.starts_with("data:text/html;") && self.showing_newtab.get() {
+            self.known_newtab_data_uris
+                .borrow_mut()
+                .insert(raw_url.to_string());
+            return Some(NEWTAB_URL.to_string());
+        }
+        self.showing_newtab.set(false);
+        Some(raw_url.to_string())
+    }
 }
 
 #[derive(Clone)]
@@ -110,31 +154,101 @@ pub struct BrowserWebView {
 }
 
 impl BrowserWebView {
-    /// Asynchronously creates an embedded WebView2 environment and controller inside `parent`.
-    pub fn create(
+    /// Creates an embedded WebView2 configured with an initial built-in New Tab HTML document.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_newtab(
         parent: HWND,
         user_data_dir: Option<PathBuf>,
+        shared_env: Option<ICoreWebView2Environment>,
+        newtab_html: String,
+        initial_scheme: PreferredColorScheme,
+        is_private: bool,
+        startup_sync: Option<StartupExtensionSync>,
+        callbacks: WebViewCallbacks,
+    ) -> Result<Self> {
+        Self::create_internal(
+            parent,
+            user_data_dir,
+            shared_env,
+            String::new(),
+            Some(newtab_html),
+            initial_scheme,
+            is_private,
+            startup_sync,
+            callbacks,
+        )
+    }
+
+    /// Creates an embedded WebView2 reusing a shared `ICoreWebView2Environment` when available.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_shared_env(
+        parent: HWND,
+        user_data_dir: Option<PathBuf>,
+        shared_env: Option<ICoreWebView2Environment>,
         initial_url: String,
         initial_scheme: PreferredColorScheme,
         is_private: bool,
+        startup_sync: Option<StartupExtensionSync>,
+        callbacks: WebViewCallbacks,
+    ) -> Result<Self> {
+        Self::create_internal(
+            parent,
+            user_data_dir,
+            shared_env,
+            initial_url,
+            None,
+            initial_scheme,
+            is_private,
+            startup_sync,
+            callbacks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_internal(
+        parent: HWND,
+        user_data_dir: Option<PathBuf>,
+        shared_env: Option<ICoreWebView2Environment>,
+        initial_url: String,
+        initial_newtab_html: Option<String>,
+        initial_scheme: PreferredColorScheme,
+        is_private: bool,
+        startup_sync: Option<StartupExtensionSync>,
         callbacks: WebViewCallbacks,
     ) -> Result<Self> {
         let inner = Rc::new(Inner {
             parent,
+            environment: RefCell::new(shared_env.clone()),
             controller: RefCell::new(None),
             webview: RefCell::new(None),
             tokens: RefCell::new(EventTokens::default()),
             state: Cell::new(NavigationState::default()),
             pending_url: RefCell::new(Some(initial_url)),
+            pending_newtab_html: RefCell::new(initial_newtab_html),
             navigating_urls: RefCell::new(HashMap::new()),
+            known_newtab_data_uris: RefCell::new(HashSet::new()),
             showing_error_for: RefCell::new(None),
+            showing_newtab: Cell::new(false),
             bounds: Cell::new(RECT::default()),
             visible: Cell::new(true),
             color_scheme: Cell::new(initial_scheme),
         });
 
-        let options: ICoreWebView2EnvironmentOptions =
-            CoreWebView2EnvironmentOptions::default().into();
+        if let Some(env) = shared_env {
+            Self::create_controller_on_env(
+                parent,
+                is_private,
+                env,
+                Rc::clone(&inner),
+                startup_sync,
+                callbacks,
+            );
+            return Ok(Self { inner });
+        }
+
+        let raw_options = CoreWebView2EnvironmentOptions::default();
+        unsafe { raw_options.set_are_browser_extensions_enabled(true) };
+        let options: ICoreWebView2EnvironmentOptions = raw_options.into();
         let user_data_hstring = user_data_dir
             .as_ref()
             .map(|dir| HSTRING::from(dir.to_string_lossy().as_ref()));
@@ -142,6 +256,7 @@ impl BrowserWebView {
             .as_ref()
             .map_or(PCWSTR::null(), |s| PCWSTR::from_raw(s.as_ptr()));
 
+        let startup_sync_cell = RefCell::new(startup_sync);
         let inner_env = Rc::clone(&inner);
         let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |error_code, environment| {
@@ -154,67 +269,15 @@ impl BrowserWebView {
                     (callbacks.on_error)("WebView2 environment creation returned null".to_string());
                     return Ok(());
                 };
-
-                let inner_ctrl = Rc::clone(&inner_env);
-                let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-                    move |ctrl_err, controller| {
-                        if let Err(err) = ctrl_err {
-                            debug_log_com_error(parent, "CreateCoreWebView2Controller", &err);
-                            (callbacks.on_error)(format!(
-                                "Failed to create WebView2 controller: {err}"
-                            ));
-                            return Ok(());
-                        }
-                        let Some(controller) = controller else {
-                            (callbacks.on_error)(
-                                "WebView2 controller creation returned null".to_string(),
-                            );
-                            return Ok(());
-                        };
-
-                        Self::on_controller_created(&inner_ctrl, controller, callbacks);
-                        Ok(())
-                    },
-                ));
-
-                if is_private {
-                    match env.cast::<ICoreWebView2Environment10>() {
-                        Ok(env10) => match unsafe { env10.CreateCoreWebView2ControllerOptions() } {
-                            Ok(opts) => {
-                                if let Err(err) = unsafe { opts.SetIsInPrivateModeEnabled(true) } {
-                                    debug_log_com_error(parent, "SetIsInPrivateModeEnabled", &err);
-                                }
-                                if let Err(err) = unsafe {
-                                    env10.CreateCoreWebView2ControllerWithOptions(
-                                        parent,
-                                        &opts,
-                                        &ctrl_handler,
-                                    )
-                                } {
-                                    debug_log_com_error(
-                                        parent,
-                                        "CreateCoreWebView2ControllerWithOptions",
-                                        &err,
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                debug_log_com_error(
-                                    parent,
-                                    "CreateCoreWebView2ControllerOptions",
-                                    &err,
-                                );
-                            }
-                        },
-                        Err(err) => {
-                            debug_log_com_error(parent, "Cast ICoreWebView2Environment10", &err);
-                        }
-                    }
-                } else if let Err(err) =
-                    unsafe { env.CreateCoreWebView2Controller(parent, &ctrl_handler) }
-                {
-                    debug_log_com_error(parent, "CreateCoreWebView2Controller", &err);
-                }
+                let sync_for_ctrl = startup_sync_cell.borrow_mut().take();
+                Self::create_controller_on_env(
+                    parent,
+                    is_private,
+                    env,
+                    Rc::clone(&inner_env),
+                    sync_for_ctrl,
+                    callbacks,
+                );
                 Ok(())
             },
         ));
@@ -235,9 +298,77 @@ impl BrowserWebView {
         Ok(Self { inner })
     }
 
+    pub fn environment(&self) -> Option<ICoreWebView2Environment> {
+        self.inner.environment.borrow().clone()
+    }
+
+    fn create_controller_on_env(
+        parent: HWND,
+        is_private: bool,
+        env: ICoreWebView2Environment,
+        inner_ctrl: Rc<Inner>,
+        sync_for_ctrl: Option<StartupExtensionSync>,
+        cbs: WebViewCallbacks,
+    ) {
+        *inner_ctrl.environment.borrow_mut() = Some(env.clone());
+        let inner_done = Rc::clone(&inner_ctrl);
+        let error_cb = Rc::clone(&cbs.on_error);
+        let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |ctrl_err, controller| {
+                if let Err(err) = ctrl_err {
+                    debug_log_com_error(parent, "CreateCoreWebView2Controller", &err);
+                    (error_cb)(format!("Failed to create WebView2 controller: {err}"));
+                    return Ok(());
+                }
+                let Some(controller) = controller else {
+                    (error_cb)("WebView2 controller creation returned null".to_string());
+                    return Ok(());
+                };
+
+                Self::on_controller_created(&inner_done, controller, sync_for_ctrl, cbs);
+                Ok(())
+            },
+        ));
+
+        if is_private {
+            match env.cast::<ICoreWebView2Environment10>() {
+                Ok(env10) => match unsafe { env10.CreateCoreWebView2ControllerOptions() } {
+                    Ok(opts) => {
+                        if let Err(err) = unsafe { opts.SetIsInPrivateModeEnabled(true) } {
+                            debug_log_com_error(parent, "SetIsInPrivateModeEnabled", &err);
+                        }
+                        if let Err(err) = unsafe {
+                            env10.CreateCoreWebView2ControllerWithOptions(
+                                parent,
+                                &opts,
+                                &ctrl_handler,
+                            )
+                        } {
+                            debug_log_com_error(
+                                parent,
+                                "CreateCoreWebView2ControllerWithOptions",
+                                &err,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        debug_log_com_error(parent, "CreateCoreWebView2ControllerOptions", &err);
+                    }
+                },
+                Err(err) => {
+                    debug_log_com_error(parent, "Cast ICoreWebView2Environment10", &err);
+                }
+            }
+        } else if let Err(err) = unsafe { env.CreateCoreWebView2Controller(parent, &ctrl_handler) }
+        {
+            debug_log_com_error(parent, "CreateCoreWebView2Controller", &err);
+        }
+    }
+
     fn on_controller_created(
         inner: &Rc<Inner>,
         controller: ICoreWebView2Controller,
+        startup_sync: Option<StartupExtensionSync>,
         callbacks: WebViewCallbacks,
     ) {
         let webview = match unsafe { controller.CoreWebView2() } {
@@ -270,19 +401,44 @@ impl BrowserWebView {
         }
 
         let pending = inner.pending_url.borrow_mut().take();
+        let pending_newtab = inner.pending_newtab_html.borrow_mut().take();
         *inner.controller.borrow_mut() = Some(controller);
         *inner.webview.borrow_mut() = Some(webview.clone());
 
-        if let Some(url) = pending {
-            if !url.is_empty() {
-                let hurl = HSTRING::from(url);
-                if let Err(err) = unsafe { webview.Navigate(&hurl) } {
-                    debug_log_com_error(inner.parent, "ICoreWebView2::Navigate", &err);
+        let parent_hwnd = inner.parent;
+        let on_ready = Rc::clone(&callbacks.on_ready);
+        let inner_nav = Rc::clone(inner);
+        let navigate_pending = Rc::new(move || {
+            if let Some(html) = &pending_newtab {
+                *inner_nav.showing_error_for.borrow_mut() = None;
+                inner_nav.showing_newtab.set(true);
+                let hhtml = HSTRING::from(html.as_str());
+                if let Err(err) = unsafe { webview.NavigateToString(&hhtml) } {
+                    debug_log_com_error(parent_hwnd, "ICoreWebView2::NavigateToString", &err);
+                }
+            } else if let Some(url) = &pending {
+                if !url.is_empty() {
+                    let hurl = HSTRING::from(url.as_str());
+                    if let Err(err) = unsafe { webview.Navigate(&hurl) } {
+                        debug_log_com_error(parent_hwnd, "ICoreWebView2::Navigate", &err);
+                    }
+                }
+            }
+            (on_ready)();
+        });
+
+        if let Some((entries, on_synced)) = startup_sync {
+            if !entries.is_empty() {
+                if let Some(wv) = inner.webview.borrow().clone() {
+                    EnvironmentExtensions::sync_startup_extensions(&wv, entries, move |updated| {
+                        on_synced(updated);
+                        navigate_pending();
+                    });
+                    return;
                 }
             }
         }
-
-        (callbacks.on_ready)();
+        navigate_pending();
     }
 
     fn attach_events(
@@ -317,8 +473,17 @@ impl BrowserWebView {
                     String::new()
                 };
 
-                if !uri.is_empty() && uri != "about:blank" {
+                if uri == "about:blank" || inner_ref.known_newtab_data_uris.borrow().contains(&uri)
+                {
+                    if inner_ref.showing_error_for.borrow().is_none() {
+                        inner_ref.showing_newtab.set(true);
+                        on_url(NEWTAB_URL.to_string());
+                    }
+                } else if uri.starts_with("data:text/html;") && inner_ref.showing_newtab.get() {
+                    inner_ref.known_newtab_data_uris.borrow_mut().insert(uri);
+                } else if !uri.is_empty() {
                     *inner_ref.showing_error_for.borrow_mut() = None;
+                    inner_ref.showing_newtab.set(false);
                     inner_ref
                         .navigating_urls
                         .borrow_mut()
@@ -344,10 +509,8 @@ impl BrowserWebView {
             let handler = SourceChangedEventHandler::create(Box::new(move |sender, _| {
                 if let Some(wv) = sender {
                     let url = read_source(&wv);
-                    if !url.is_empty()
-                        && !(url == "about:blank" && inner_ref.showing_error_for.borrow().is_some())
-                    {
-                        on_url(url);
+                    if let Some(mapped) = inner_ref.map_display_url(&url) {
+                        on_url(mapped);
                     }
                 }
                 Ok(())
@@ -414,10 +577,8 @@ impl BrowserWebView {
                     }
 
                     let url = read_source(&wv);
-                    if !url.is_empty()
-                        && !(url == "about:blank" && inner_ref.showing_error_for.borrow().is_some())
-                    {
-                        on_url(url);
+                    if let Some(mapped) = inner_ref.map_display_url(&url) {
+                        on_url(mapped);
                     }
                     if inner_ref.showing_error_for.borrow().is_none() {
                         on_title(read_title(&wv));
@@ -535,6 +696,11 @@ impl BrowserWebView {
                 } else if ctrl && shift && !alt && vkey == u32::from(b'N') {
                     let _ = unsafe { args.SetHandled(true) };
                     on_shortcut(Shortcut::NewPrivateWindow);
+                } else if ctrl && shift && !alt && vkey == u32::from(b'E') {
+                    let _ = unsafe { args.SetHandled(true) };
+                    on_shortcut(Shortcut::OpenExtensions);
+                } else if !ctrl && !shift && !alt && vkey == u32::from(VK_ESCAPE.0) {
+                    on_shortcut(Shortcut::Escape);
                 } else if ctrl && !shift && !alt && vkey == u32::from(b'T') {
                     let _ = unsafe { args.SetHandled(true) };
                     on_shortcut(Shortcut::NewTab);
@@ -573,11 +739,34 @@ impl BrowserWebView {
         }
 
         *inner.tokens.borrow_mut() = tokens;
+
+        if let Some(cb) = callbacks.on_got_focus.as_ref().map(Rc::clone) {
+            let handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+                cb();
+                Ok(())
+            }));
+            let mut token = 0;
+            if unsafe { controller.add_GotFocus(&handler, &mut token) }.is_ok() {
+                inner.tokens.borrow_mut().got_focus = Some(token);
+            }
+        }
+        if let Some(cb) = callbacks.on_lost_focus.as_ref().map(Rc::clone) {
+            let handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+                cb();
+                Ok(())
+            }));
+            let mut token = 0;
+            if unsafe { controller.add_LostFocus(&handler, &mut token) }.is_ok() {
+                inner.tokens.borrow_mut().lost_focus = Some(token);
+            }
+        }
         Ok(())
     }
 
     pub fn navigate(&self, url: &str) -> Result<()> {
         *self.inner.showing_error_for.borrow_mut() = None;
+        self.inner.showing_newtab.set(false);
+        *self.inner.pending_newtab_html.borrow_mut() = None;
         let wv_guard = self.inner.webview.borrow();
         if let Some(wv) = wv_guard.as_ref() {
             let hurl = HSTRING::from(url);
@@ -591,8 +780,25 @@ impl BrowserWebView {
         }
     }
 
+    pub fn navigate_to_newtab(&self, html: &str) -> Result<()> {
+        *self.inner.showing_error_for.borrow_mut() = None;
+        self.inner.showing_newtab.set(true);
+        *self.inner.pending_url.borrow_mut() = None;
+        if let Some(wv) = self.inner.webview.borrow().as_ref() {
+            let hhtml = HSTRING::from(html);
+            unsafe { wv.NavigateToString(&hhtml) }.map_err(|err| {
+                debug_log_com_error(self.inner.parent, "ICoreWebView2::NavigateToString", &err);
+                anyhow!("Failed to render New Tab page: {err}")
+            })?;
+        } else {
+            *self.inner.pending_newtab_html.borrow_mut() = Some(html.to_string());
+        }
+        Ok(())
+    }
+
     pub fn show_error_page(&self, failed_url: &str, html: &str) -> Result<()> {
         *self.inner.showing_error_for.borrow_mut() = Some(failed_url.to_string());
+        self.inner.showing_newtab.set(false);
         if let Some(wv) = self.inner.webview.borrow().as_ref() {
             let hhtml = HSTRING::from(html);
             unsafe { wv.NavigateToString(&hhtml) }.map_err(|err| {
@@ -766,6 +972,12 @@ impl BrowserWebView {
             if let Some(t) = tokens.accelerator_key_pressed {
                 let _ = unsafe { ctrl.remove_AcceleratorKeyPressed(t) };
             }
+            if let Some(t) = tokens.got_focus {
+                let _ = unsafe { ctrl.remove_GotFocus(t) };
+            }
+            if let Some(t) = tokens.lost_focus {
+                let _ = unsafe { ctrl.remove_LostFocus(t) };
+            }
             if let Err(err) = unsafe { ctrl.Close() } {
                 debug_log_com_error(self.inner.parent, "ICoreWebView2Controller::Close", &err);
             }
@@ -817,6 +1029,326 @@ fn apply_color_scheme(parent: HWND, webview: &ICoreWebView2, scheme: PreferredCo
             debug_log_com_error(parent, "ICoreWebView2_13::Profile", &err);
         }
     }
+}
+
+/// Helper around WebView2's `ICoreWebView2Profile7` and `ICoreWebView2BrowserExtension` APIs.
+pub struct EnvironmentExtensions;
+
+impl EnvironmentExtensions {
+    pub fn add_extension<F: FnOnce(Result<(String, String)>) + 'static>(
+        bv: &BrowserWebView,
+        folder: &Path,
+        on_done: F,
+    ) {
+        let Some(wv) = bv.inner.webview.borrow().clone() else {
+            on_done(Err(anyhow!("WebView2 is not ready yet")));
+            return;
+        };
+        let profile = match profile7(&wv) {
+            Ok(p) => p,
+            Err(err) => {
+                on_done(Err(err));
+                return;
+            }
+        };
+        let hpath = HSTRING::from(folder.to_string_lossy().as_ref());
+        let cb = RefCell::new(Some(on_done));
+        let handler =
+            ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |err, ext_opt| {
+                let Some(done) = cb.borrow_mut().take() else {
+                    return Ok(());
+                };
+                if let Err(e) = err {
+                    done(Err(anyhow!("AddBrowserExtension failed: {e}")));
+                    return Ok(());
+                }
+                let Some(ext) = ext_opt else {
+                    done(Err(anyhow!("AddBrowserExtension returned null extension")));
+                    return Ok(());
+                };
+                let (id, name, _) = read_extension_info(&ext);
+                done(Ok((id, name)));
+                Ok(())
+            }));
+        if let Err(err) = unsafe { profile.AddBrowserExtension(&hpath, &handler) } {
+            debug_log_com_error(
+                bv.inner.parent,
+                "ICoreWebView2Profile7::AddBrowserExtension",
+                &err,
+            );
+        }
+    }
+
+    pub fn set_extension_enabled<F: FnOnce(Result<()>) + 'static>(
+        bv: &BrowserWebView,
+        ext_id: &str,
+        enabled: bool,
+        on_done: F,
+    ) {
+        let Some(wv) = bv.inner.webview.borrow().clone() else {
+            on_done(Err(anyhow!("WebView2 is not ready yet")));
+            return;
+        };
+        let target_id = ext_id.to_string();
+        let cb = RefCell::new(Some(on_done));
+        fetch_profile_extensions(&wv, move |res| {
+            let Some(done) = cb.borrow_mut().take() else {
+                return;
+            };
+            match res {
+                Err(err) => done(Err(err)),
+                Ok(exts) => {
+                    let Some((_, _, _, ext)) =
+                        exts.into_iter().find(|(id, _, _, _)| id == &target_id)
+                    else {
+                        done(Ok(()));
+                        return;
+                    };
+                    let inner_cb = RefCell::new(Some(done));
+                    let handler =
+                        BrowserExtensionEnableCompletedHandler::create(Box::new(move |err| {
+                            if let Some(finish) = inner_cb.borrow_mut().take() {
+                                finish(err.map_err(|e| anyhow!("Enable failed: {e}")));
+                            }
+                            Ok(())
+                        }));
+                    if let Err(err) = unsafe { ext.Enable(enabled, &handler) } {
+                        debug_log_com_error(
+                            HWND::default(),
+                            "ICoreWebView2BrowserExtension::Enable",
+                            &err,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn remove_extension<F: FnOnce(Result<()>) + 'static>(
+        bv: &BrowserWebView,
+        ext_id: &str,
+        on_done: F,
+    ) {
+        let Some(wv) = bv.inner.webview.borrow().clone() else {
+            on_done(Err(anyhow!("WebView2 is not ready yet")));
+            return;
+        };
+        let target_id = ext_id.to_string();
+        let cb = RefCell::new(Some(on_done));
+        fetch_profile_extensions(&wv, move |res| {
+            let Some(done) = cb.borrow_mut().take() else {
+                return;
+            };
+            match res {
+                Err(err) => done(Err(err)),
+                Ok(exts) => {
+                    let Some((_, _, _, ext)) =
+                        exts.into_iter().find(|(id, _, _, _)| id == &target_id)
+                    else {
+                        done(Ok(()));
+                        return;
+                    };
+                    let inner_cb = RefCell::new(Some(done));
+                    let handler =
+                        BrowserExtensionRemoveCompletedHandler::create(Box::new(move |err| {
+                            if let Some(finish) = inner_cb.borrow_mut().take() {
+                                finish(err.map_err(|e| anyhow!("Remove failed: {e}")));
+                            }
+                            Ok(())
+                        }));
+                    if let Err(err) = unsafe { ext.Remove(&handler) } {
+                        debug_log_com_error(
+                            HWND::default(),
+                            "ICoreWebView2BrowserExtension::Remove",
+                            &err,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn sync_startup_extensions<F: FnOnce(Vec<ExtensionEntry>) + 'static>(
+        webview: &ICoreWebView2,
+        entries: Vec<ExtensionEntry>,
+        on_done: F,
+    ) {
+        let Ok(profile) = profile7(webview) else {
+            on_done(entries);
+            return;
+        };
+        let cb = RefCell::new(Some(on_done));
+        fetch_profile_extensions(webview, move |res| {
+            let Some(done) = cb.borrow_mut().take() else {
+                return;
+            };
+            let existing = res.unwrap_or_default();
+            sync_step(0, entries, existing, profile, Box::new(done));
+        });
+    }
+}
+
+fn sync_step(
+    idx: usize,
+    entries: Vec<ExtensionEntry>,
+    existing: Vec<(String, String, bool, ICoreWebView2BrowserExtension)>,
+    profile: ICoreWebView2Profile7,
+    on_done: Box<dyn FnOnce(Vec<ExtensionEntry>)>,
+) {
+    if idx >= entries.len() {
+        on_done(entries);
+        return;
+    }
+
+    let entry = entries[idx].clone();
+    if let Some((_, _, cur_enabled, ext)) = existing.iter().find(|(id, _, _, _)| id == &entry.id) {
+        if *cur_enabled != entry.enabled {
+            let ext = ext.clone();
+            let state_cell = Rc::new(RefCell::new(Some((entries, existing, profile, on_done))));
+            let state_cb = Rc::clone(&state_cell);
+            let handler = BrowserExtensionEnableCompletedHandler::create(Box::new(move |_| {
+                if let Some((entries_inner, existing_inner, profile_inner, done)) =
+                    state_cb.borrow_mut().take()
+                {
+                    sync_step(idx + 1, entries_inner, existing_inner, profile_inner, done);
+                }
+                Ok(())
+            }));
+            if unsafe { ext.Enable(entry.enabled, &handler) }.is_err() {
+                if let Some((entries_fallback, _, _, done)) = state_cell.borrow_mut().take() {
+                    done(entries_fallback);
+                }
+            }
+            return;
+        }
+        sync_step(idx + 1, entries, existing, profile, on_done);
+        return;
+    }
+
+    if !entry.enabled {
+        sync_step(idx + 1, entries, existing, profile, on_done);
+        return;
+    }
+
+    let Ok(dir) = resolve_extension_dir(&entry) else {
+        sync_step(idx + 1, entries, existing, profile, on_done);
+        return;
+    };
+    if !dir.join("manifest.json").is_file() {
+        sync_step(idx + 1, entries, existing, profile, on_done);
+        return;
+    }
+
+    let hpath = HSTRING::from(dir.to_string_lossy().as_ref());
+    let state_cell = Rc::new(RefCell::new(Some((entries, existing, profile, on_done))));
+    let state_cb = Rc::clone(&state_cell);
+    let handler =
+        ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |err, ext_opt| {
+            let Some((mut entries_inner, existing_inner, profile_inner, done)) =
+                state_cb.borrow_mut().take()
+            else {
+                return Ok(());
+            };
+            if err.is_ok() {
+                if let Some(ext) = ext_opt {
+                    let (wv2_id, wv2_name, _) = read_extension_info(&ext);
+                    apply_synced_id(&mut entries_inner, idx, &wv2_id, &wv2_name);
+                }
+            }
+            sync_step(idx + 1, entries_inner, existing_inner, profile_inner, done);
+            Ok(())
+        }));
+    let prof = state_cell
+        .borrow()
+        .as_ref()
+        .expect("state present")
+        .2
+        .clone();
+    if unsafe { prof.AddBrowserExtension(&hpath, &handler) }.is_err() {
+        if let Some((entries_fb, existing_fb, profile_fb, done_fb)) = state_cell.borrow_mut().take()
+        {
+            sync_step(idx + 1, entries_fb, existing_fb, profile_fb, done_fb);
+        }
+    }
+}
+
+fn profile7(webview: &ICoreWebView2) -> Result<ICoreWebView2Profile7> {
+    let wv13: ICoreWebView2_13 = webview
+        .cast()
+        .map_err(|e| anyhow!("ICoreWebView2_13 unsupported: {e}"))?;
+    let profile =
+        unsafe { wv13.Profile() }.map_err(|e| anyhow!("Failed to query WebView2 profile: {e}"))?;
+    profile
+        .cast::<ICoreWebView2Profile7>()
+        .map_err(|e| anyhow!("WebView2 Profile7 extensions API unavailable: {e}"))
+}
+
+fn fetch_profile_extensions<
+    F: FnOnce(Result<Vec<(String, String, bool, ICoreWebView2BrowserExtension)>>) + 'static,
+>(
+    webview: &ICoreWebView2,
+    on_done: F,
+) {
+    let profile = match profile7(webview) {
+        Ok(p) => p,
+        Err(err) => {
+            on_done(Err(err));
+            return;
+        }
+    };
+    let cb = Rc::new(RefCell::new(Some(on_done)));
+    let cb_inner = Rc::clone(&cb);
+    let handler =
+        ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |err, list| {
+            let Some(done) = cb_inner.borrow_mut().take() else {
+                return Ok(());
+            };
+            if let Err(e) = err {
+                done(Err(anyhow!("GetBrowserExtensions failed: {e}")));
+                return Ok(());
+            }
+            let Some(list) = list else {
+                done(Ok(Vec::new()));
+                return Ok(());
+            };
+            let mut count = 0u32;
+            if unsafe { list.Count(&mut count) }.is_err() {
+                done(Ok(Vec::new()));
+                return Ok(());
+            }
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+                    let (id, name, enabled) = read_extension_info(&ext);
+                    out.push((id, name, enabled, ext));
+                }
+            }
+            done(Ok(out));
+            Ok(())
+        }));
+    if let Err(err) = unsafe { profile.GetBrowserExtensions(&handler) } {
+        if let Some(done) = cb.borrow_mut().take() {
+            done(Err(anyhow!("GetBrowserExtensions call failed: {err}")));
+        }
+    }
+}
+
+fn read_extension_info(ext: &ICoreWebView2BrowserExtension) -> (String, String, bool) {
+    let mut id_raw = PWSTR::null();
+    let id = if unsafe { ext.Id(&mut id_raw) }.is_ok() {
+        take_pwstr(id_raw)
+    } else {
+        String::new()
+    };
+    let mut name_raw = PWSTR::null();
+    let name = if unsafe { ext.Name(&mut name_raw) }.is_ok() {
+        take_pwstr(name_raw)
+    } else {
+        String::new()
+    };
+    let mut enabled = BOOL::default();
+    let _ = unsafe { ext.IsEnabled(&mut enabled) };
+    (id, name, enabled.as_bool())
 }
 
 #[cfg(debug_assertions)]

@@ -1,4 +1,7 @@
 pub mod draw;
+pub mod extension_popup_window;
+pub mod extensions_dialog;
+pub mod extensions_popup;
 pub mod popup_menu;
 pub mod settings_dialog;
 pub mod tab_bar;
@@ -35,6 +38,7 @@ use toolbar::Toolbar;
 pub const ID_MENU_NEW_TAB: u32 = 2005;
 pub const ID_MENU_NEW_PRIVATE: u32 = 2001;
 pub const ID_MENU_SETTINGS: u32 = 2002;
+pub const ID_MENU_EXTENSIONS: u32 = 2006;
 pub const ID_MENU_ABOUT: u32 = 2003;
 pub const ID_MENU_EXIT: u32 = 2004;
 

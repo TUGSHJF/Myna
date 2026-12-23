@@ -31,6 +31,8 @@ cargo run
 ## Data & Configuration Paths
 
 - **Settings:** `%APPDATA%\MyBrowser\config.json`
+- **Extensions manifest:** `%APPDATA%\MyBrowser\extensions.json`
+- **Unpacked extensions:** `%LOCALAPPDATA%\MyBrowser\WebView2\Extensions\`
 - **WebView2 user data:** `%LOCALAPPDATA%\MyBrowser\WebView2\`
 
 ## Keyboard Shortcuts
@@ -49,9 +51,10 @@ cargo run
 | `Alt+Left` | Go back |
 | `Alt+Right` | Go forward |
 | `Ctrl+Shift+N` | Open a new InPrivate window |
+| `Ctrl+Shift+E` | Open Extensions manager |
 | `F12` | Open WebView2 DevTools (debug builds only) |
 
 ## Version & License
 
-- Current version: `0.5.5`
+- Current version: `0.6.4`
 - License: MIT

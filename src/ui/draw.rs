@@ -1,23 +1,27 @@
+use std::path::Path;
 use std::ptr;
 
 use anyhow::{bail, Result};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::GdiPlus::{
-    DashCapRound, FillModeAlternate, FontStyleBold, FontStyleRegular, GdipAddPathArc,
-    GdipAddPathLine, GdipAddPathRectangle, GdipClosePathFigure, GdipCreateBitmapFromScan0,
-    GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreateLineBrush,
-    GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush,
-    GdipDeleteFont, GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawEllipse, GdipDrawLine, GdipDrawPath,
-    GdipDrawString, GdipFillPath, GdipGetImageGraphicsContext, GdipSetLinePresetBlend,
-    GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetSmoothingMode, GdipSetStringFormatAlign,
-    GdipSetStringFormatLineAlign, GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup,
-    GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage,
-    GpLineGradient, GpPath, GpPen, GpSolidFill, GpStringFormat, LineCapRound, LineJoinRound,
-    Ok as GdipOk, PixelFormatAlpha, PixelFormatGDI, PixelFormatPAlpha, PointF, RectF,
-    SmoothingModeAntiAlias, StringAlignmentCenter, StringAlignmentNear,
-    TextRenderingHintAntiAliasGridFit, UnitPixel, WrapModeTileFlipXY,
+    ColorAdjustTypeBitmap, ColorMatrix, ColorMatrixFlagsDefault, DashCapRound, FillModeAlternate,
+    FontStyleBold, FontStyleRegular, GdipAddPathArc, GdipAddPathLine, GdipAddPathRectangle,
+    GdipClosePathFigure, GdipCreateBitmapFromFile, GdipCreateBitmapFromScan0, GdipCreateFont,
+    GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreateImageAttributes,
+    GdipCreateLineBrush, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill,
+    GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily,
+    GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDeleteStringFormat, GdipDisposeImage,
+    GdipDisposeImageAttributes, GdipDrawEllipse, GdipDrawImageRect, GdipDrawImageRectRect,
+    GdipDrawLine, GdipDrawPath, GdipDrawString, GdipFillPath, GdipGetImageGraphicsContext,
+    GdipGetImageHeight, GdipGetImageWidth, GdipSetImageAttributesColorMatrix,
+    GdipSetLinePresetBlend, GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetSmoothingMode,
+    GdipSetStringFormatAlign, GdipSetStringFormatLineAlign, GdipSetTextRenderingHint,
+    GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily,
+    GpGraphics, GpImage, GpImageAttributes, GpLineGradient, GpPath, GpPen, GpSolidFill,
+    GpStringFormat, LineCapRound, LineJoinRound, Ok as GdipOk, PixelFormatAlpha, PixelFormatGDI,
+    PixelFormatPAlpha, PointF, RectF, SmoothingModeAntiAlias, StringAlignmentCenter,
+    StringAlignmentNear, TextRenderingHintAntiAliasGridFit, UnitPixel, WrapModeTileFlipXY,
 };
 
 use crate::util::to_wide;
@@ -44,6 +48,9 @@ pub enum Glyph {
     Maximize,
     Restore,
     ChevronDown,
+    Puzzle,
+    Check,
+    Pin,
 }
 
 /// Process-lifetime guard for GDI+ startup and shutdown.
@@ -99,6 +106,49 @@ pub fn glass_pill(hdc: HDC, rect: [f32; 4], bg_color: u32, border_color: u32, bo
 pub fn draw_glyph(hdc: HDC, glyph: Glyph, x: f32, y: f32, size: f32, color: u32) {
     if let Some(canvas) = GraphicsCanvas::from_hdc(hdc) {
         canvas.draw_glyph(glyph, x, y, size, color);
+    }
+}
+
+pub struct CachedBitmap {
+    bitmap: *mut GpBitmap,
+    width: u32,
+    height: u32,
+}
+
+impl CachedBitmap {
+    /// Loads a PNG/image file natively via GDI+ (`GdipCreateBitmapFromFile`).
+    pub fn from_file(path: &Path) -> Option<Self> {
+        let wide = to_wide(&path.to_string_lossy());
+        let mut bitmap: *mut GpBitmap = ptr::null_mut();
+        if unsafe { GdipCreateBitmapFromFile(PCWSTR(wide.as_ptr()), &mut bitmap) } != GdipOk
+            || bitmap.is_null()
+        {
+            return None;
+        }
+        let mut width = 0u32;
+        let mut height = 0u32;
+        unsafe {
+            GdipGetImageWidth(bitmap as *mut GpImage, &mut width);
+            GdipGetImageHeight(bitmap as *mut GpImage, &mut height);
+        }
+        if width == 0 || height == 0 {
+            unsafe { GdipDisposeImage(bitmap as *mut GpImage) };
+            return None;
+        }
+        Some(Self {
+            bitmap,
+            width,
+            height,
+        })
+    }
+}
+
+impl Drop for CachedBitmap {
+    fn drop(&mut self) {
+        if !self.bitmap.is_null() {
+            unsafe { GdipDisposeImage(self.bitmap as *mut GpImage) };
+            self.bitmap = ptr::null_mut();
+        }
     }
 }
 
@@ -180,6 +230,58 @@ impl GraphicsCanvas {
 
     pub fn draw_glyph(&self, glyph: Glyph, x: f32, y: f32, size: f32, color: u32) {
         draw_glyph_gfx(self.gfx, glyph, x, y, size, color);
+    }
+
+    pub fn draw_pin_filled(&self, x: f32, y: f32, size: f32, stops: &[u32]) {
+        draw_filled_pin_gfx(self.gfx, x, y, size, stops);
+    }
+
+    pub fn draw_bitmap(&self, bmp: &CachedBitmap, [x, y, w, h]: [f32; 4], opacity: f32) {
+        if w <= 0.0 || h <= 0.0 || opacity <= 0.0 || bmp.bitmap.is_null() {
+            return;
+        }
+        unsafe {
+            if opacity >= 0.99 {
+                let _ = GdipDrawImageRect(self.gfx, bmp.bitmap as *mut GpImage, x, y, w, h);
+            } else {
+                let mut attrs: *mut GpImageAttributes = ptr::null_mut();
+                if GdipCreateImageAttributes(&mut attrs) == GdipOk && !attrs.is_null() {
+                    let mut cm = ColorMatrix::default();
+                    cm.m[0] = 1.0;
+                    cm.m[6] = 1.0;
+                    cm.m[12] = 1.0;
+                    cm.m[18] = opacity.clamp(0.0, 1.0);
+                    cm.m[24] = 1.0;
+                    if GdipSetImageAttributesColorMatrix(
+                        attrs,
+                        ColorAdjustTypeBitmap,
+                        true,
+                        &cm,
+                        ptr::null(),
+                        ColorMatrixFlagsDefault,
+                    ) == GdipOk
+                    {
+                        let _ = GdipDrawImageRectRect(
+                            self.gfx,
+                            bmp.bitmap as *mut GpImage,
+                            x,
+                            y,
+                            w,
+                            h,
+                            0.0,
+                            0.0,
+                            bmp.width as f32,
+                            bmp.height as f32,
+                            UnitPixel,
+                            attrs,
+                            0,
+                            ptr::null_mut(),
+                        );
+                    }
+                    GdipDisposeImageAttributes(attrs);
+                }
+            }
+        }
     }
 
     pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: u32, width: f32) {
@@ -619,7 +721,93 @@ fn draw_glyph_gfx(gfx: *mut GpGraphics, glyph: Glyph, x: f32, y: f32, size: f32,
                 GdipDrawLine(gfx, pen, x + s * 0.22, y + s * 0.36, cx, y + s * 0.64);
                 GdipDrawLine(gfx, pen, cx, y + s * 0.64, x + s * 0.78, y + s * 0.36);
             }
+            Glyph::Puzzle => {
+                rounded_rect_stroke_gfx(
+                    gfx,
+                    [x + s * 0.18, y + s * 0.28, s * 0.56, s * 0.54],
+                    s * 0.08,
+                    color,
+                    stroke,
+                );
+                GdipDrawEllipse(gfx, pen, cx - s * 0.12, y + s * 0.12, s * 0.20, s * 0.18);
+                GdipDrawEllipse(gfx, pen, x + s * 0.72, cy - s * 0.04, s * 0.16, s * 0.18);
+            }
+            Glyph::Check => {
+                GdipDrawLine(
+                    gfx,
+                    pen,
+                    x + s * 0.20,
+                    y + s * 0.52,
+                    x + s * 0.42,
+                    y + s * 0.74,
+                );
+                GdipDrawLine(
+                    gfx,
+                    pen,
+                    x + s * 0.42,
+                    y + s * 0.74,
+                    x + s * 0.80,
+                    y + s * 0.28,
+                );
+            }
+            Glyph::Pin => {
+                if let Some(path) = pin_head_path(x, y, s) {
+                    GdipDrawPath(gfx, pen, path);
+                    GdipDeletePath(path);
+                }
+                GdipDrawLine(gfx, pen, cx, y + s * 0.62, cx, y + s * 0.88);
+            }
         }
         GdipDeletePen(pen);
+    }
+}
+
+fn pin_head_path(x: f32, y: f32, s: f32) -> Option<*mut GpPath> {
+    let mut path: *mut GpPath = ptr::null_mut();
+    if unsafe { GdipCreatePath(FillModeAlternate, &mut path) } != GdipOk || path.is_null() {
+        return None;
+    }
+    unsafe {
+        GdipAddPathLine(path, x + s * 0.30, y + s * 0.16, x + s * 0.70, y + s * 0.16);
+        GdipAddPathLine(path, x + s * 0.70, y + s * 0.16, x + s * 0.63, y + s * 0.44);
+        GdipAddPathLine(path, x + s * 0.63, y + s * 0.44, x + s * 0.78, y + s * 0.62);
+        GdipAddPathLine(path, x + s * 0.78, y + s * 0.62, x + s * 0.22, y + s * 0.62);
+        GdipAddPathLine(path, x + s * 0.22, y + s * 0.62, x + s * 0.37, y + s * 0.44);
+        GdipClosePathFigure(path);
+    }
+    Some(path)
+}
+
+fn draw_filled_pin_gfx(gfx: *mut GpGraphics, x: f32, y: f32, s: f32, stops: &[u32]) {
+    if s <= 0.0 || stops.is_empty() {
+        return;
+    }
+    if let Some(path) = pin_head_path(x, y, s) {
+        let p1 = PointF { X: x, Y: y };
+        let p2 = PointF { X: x + s, Y: y + s };
+        let mut grad: *mut GpLineGradient = ptr::null_mut();
+        let last = stops[stops.len() - 1];
+        if unsafe { GdipCreateLineBrush(&p1, &p2, stops[0], last, WrapModeTileFlipXY, &mut grad) }
+            == GdipOk
+            && !grad.is_null()
+        {
+            if stops.len() > 2 {
+                let n = stops.len();
+                let positions: Vec<f32> = (0..n).map(|i| i as f32 / (n - 1) as f32).collect();
+                unsafe {
+                    GdipSetLinePresetBlend(grad, stops.as_ptr(), positions.as_ptr(), n as i32)
+                };
+            }
+            unsafe { GdipFillPath(gfx, grad as *mut GpBrush, path) };
+            unsafe { GdipDeleteBrush(grad as *mut GpBrush) };
+        }
+        unsafe { GdipDeletePath(path) };
+    }
+    if let Some(pen) = create_round_pen(stops[stops.len() / 2], (s * 0.11).max(1.4)) {
+        let cx = x + s * 0.5;
+        unsafe {
+            GdipDrawLine(gfx, pen, cx, y + s * 0.60, cx, y + s * 0.88);
+            GdipDeletePen(pen);
+        }
     }
 }

@@ -32,12 +32,24 @@ pub fn set_window_text(hwnd: HWND, text: &str) {
     let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) };
 }
 
+pub const NEWTAB_URL: &str = "myna://newtab";
+
+/// Returns true when `input` refers to Myna's built-in New Tab page.
+pub fn is_newtab_url(input: &str) -> bool {
+    let trimmed = input.trim().trim_end_matches('/');
+    trimmed.eq_ignore_ascii_case("myna://newtab") || trimmed.eq_ignore_ascii_case("about:newtab")
+}
+
 /// Normalizes user input from the address bar into a navigable URL, adding
 /// `https://` to bare domains or falling back to the configured search engine.
 pub fn resolve_navigation_target(input: &str, search_engine: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
+    }
+
+    if is_newtab_url(trimmed) {
+        return Some(NEWTAB_URL.to_string());
     }
 
     if let Some(explicit) = parse_explicit_scheme_url(trimmed) {
@@ -168,5 +180,13 @@ mod tests {
             Some("https://duckduckgo.com/?q=rust")
         );
         assert_eq!(resolve_navigation_target("   ", "duckduckgo"), None);
+        assert_eq!(
+            resolve_navigation_target("myna://newtab", "duckduckgo").as_deref(),
+            Some("myna://newtab")
+        );
+        assert_eq!(
+            resolve_navigation_target("about:newtab", "duckduckgo").as_deref(),
+            Some("myna://newtab")
+        );
     }
 }

@@ -8,6 +8,41 @@ pub const DEFAULT_HOMEPAGE: &str = "https://duckduckgo.com";
 pub const DEFAULT_SEARCH_ENGINE: &str = "duckduckgo";
 pub const DEFAULT_DOH_RESOLVER: &str = "https://cloudflare-dns.com/dns-query";
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickLink {
+    pub title: String,
+    pub url: String,
+}
+
+pub fn default_newtab_links() -> Vec<QuickLink> {
+    vec![
+        QuickLink {
+            title: "Google".to_string(),
+            url: "https://google.com".to_string(),
+        },
+        QuickLink {
+            title: "DuckDuckGo".to_string(),
+            url: "https://duckduckgo.com".to_string(),
+        },
+        QuickLink {
+            title: "GitHub".to_string(),
+            url: "https://github.com".to_string(),
+        },
+        QuickLink {
+            title: "YouTube".to_string(),
+            url: "https://youtube.com".to_string(),
+        },
+        QuickLink {
+            title: "Wikipedia".to_string(),
+            url: "https://wikipedia.org".to_string(),
+        },
+        QuickLink {
+            title: "Reddit".to_string(),
+            url: "https://reddit.com".to_string(),
+        },
+    ]
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -42,6 +77,8 @@ pub struct Config {
     pub search_engine: String,
     pub theme: Theme,
     pub private_window_default: bool,
+    #[serde(default = "default_newtab_links")]
+    pub newtab_links: Vec<QuickLink>,
     pub phase2: Phase2Config,
 }
 
@@ -52,6 +89,7 @@ impl Default for Config {
             search_engine: DEFAULT_SEARCH_ENGINE.to_string(),
             theme: Theme::System,
             private_window_default: false,
+            newtab_links: default_newtab_links(),
             phase2: Phase2Config::default(),
         }
     }
@@ -128,6 +166,7 @@ mod tests {
         assert_eq!(cfg.search_engine, DEFAULT_SEARCH_ENGINE);
         assert_eq!(cfg.theme, Theme::System);
         assert!(!cfg.private_window_default);
+        assert_eq!(cfg.newtab_links.len(), 6);
         assert!(cfg.phase2.adblock);
         assert!(!cfg.phase2.doh);
         assert_eq!(cfg.phase2.doh_resolver, DEFAULT_DOH_RESOLVER);
@@ -141,6 +180,7 @@ mod tests {
         assert_eq!(value["search_engine"], "duckduckgo");
         assert_eq!(value["theme"], "system");
         assert_eq!(value["private_window_default"], false);
+        assert_eq!(value["newtab_links"].as_array().map(|a| a.len()), Some(6));
         assert_eq!(value["phase2"]["adblock"], false);
         assert_eq!(value["phase2"]["doh"], false);
         assert_eq!(

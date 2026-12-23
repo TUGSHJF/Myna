@@ -3,6 +3,8 @@
 mod app;
 mod config;
 mod error_page;
+mod extensions;
+mod newtab;
 mod ui;
 mod util;
 mod webview;
@@ -14,8 +16,8 @@ use anyhow::{Context, Result};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, ExcludeClipRect, GetMonitorInfoW, GetWindowDC, MonitorFromWindow, ReleaseDC,
-    UpdateWindow, COLOR_BTNFACE, HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, UpdateWindow, HBRUSH, HDC, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -29,16 +31,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_LEFT, VK_RIGHT, VK_T
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateAcceleratorTableW, CreateWindowExW, DefWindowProcW, DestroyAcceleratorTable,
     DispatchMessageW, GetAncestor, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    IsZoomed, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateAcceleratorW, TranslateMessage, ACCEL, CW_USEDEFAULT, FALT,
-    FCONTROL, FSHIFT, FVIRTKEY, GA_ROOT, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, MB_ICONERROR,
-    MB_OK, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOVE,
-    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    IsIconic, IsZoomed, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassExW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateAcceleratorW, TranslateMessage, ACCEL,
+    CW_USEDEFAULT, FALT, FCONTROL, FSHIFT, FVIRTKEY, GA_ROOT, GWLP_USERDATA, GWL_STYLE, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, MB_ICONERROR, MB_OK, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED,
+    SIZE_MINIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_MAXIMIZE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
+    WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCPAINT,
+    WM_RBUTTONDOWN, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use app::{
@@ -127,7 +130,7 @@ fn run() -> Result<()> {
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinstance.into(),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut core::ffi::c_void),
+        hbrBackground: HBRUSH(std::ptr::null_mut()),
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()
     };
@@ -191,6 +194,11 @@ fn run() -> Result<()> {
             key: VK_TAB.0,
             cmd: ID_ACCEL_PREV_TAB,
         },
+        ACCEL {
+            fVirt: FCONTROL | FSHIFT | FVIRTKEY,
+            key: u16::from(b'E'),
+            cmd: app::ID_ACCEL_EXTENSIONS,
+        },
     ];
     for digit in 0..9u16 {
         accels.push(ACCEL {
@@ -220,6 +228,18 @@ fn run() -> Result<()> {
             break;
         }
         let target = unsafe { GetAncestor(msg.hwnd, GA_ROOT) };
+        if matches!(
+            msg.message,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN
+        ) && !target.0.is_null()
+        {
+            if let Some(app) = get_app(target) {
+                let is_popup_msg = app.extension_popup_hwnd().is_some_and(|p| target == p);
+                if !is_popup_msg && msg.hwnd != app.toolbar_hwnd() {
+                    app.dismiss_extension_popup();
+                }
+            }
+        }
         let is_accel =
             !target.0.is_null() && unsafe { TranslateAcceleratorW(target, haccel, &msg) } != 0;
         if !is_accel {
@@ -325,33 +345,25 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_NCCALCSIZE => {
             if wparam.0 != 0 {
-                if unsafe { IsZoomed(hwnd) }.as_bool() {
+                if unsafe { IsZoomed(hwnd) }.as_bool() && !unsafe { IsIconic(hwnd) }.as_bool() {
                     let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
-                    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                    let proposed = params.rgrc[0];
+                    // Use MonitorFromRect on the proposed destination rect so moving a maximized
+                    // window to another monitor evaluates the destination monitor's rcWork.
+                    let monitor = unsafe { MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST) };
                     let mut mi = MONITORINFO {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                         ..Default::default()
                     };
                     if unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() {
-                        let dpi = ui::window_dpi(hwnd);
-                        let inset = (6 * dpi as i32) / 96;
-                        let work = effective_maximized_work_area(mi);
-                        params.rgrc[0] = maximized_client_rect(work, inset);
+                        params.rgrc[0] = effective_maximized_work_area(mi);
                     }
                 }
                 return LRESULT(0);
             }
             LRESULT(0)
         }
-        WM_NCPAINT => {
-            if unsafe { IsZoomed(hwnd) }.as_bool() {
-                if let Some(app) = get_app(hwnd) {
-                    paint_maximized_inset(hwnd, app.effective_theme());
-                    return LRESULT(0);
-                }
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
+        WM_NCPAINT => LRESULT(0),
         WM_NCHITTEST => hit_test_borderless(hwnd, lparam),
         WM_GETMINMAXINFO => {
             let info = lparam.0 as *mut MINMAXINFO;
@@ -363,13 +375,48 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SIZE => {
             let kind = wparam.0 as u32;
+            let mut client = RECT::default();
+            let has_client = unsafe { GetClientRect(hwnd, &mut client) }.is_ok();
+            let cli_w = if has_client {
+                client.right - client.left
+            } else {
+                0
+            };
+            let cli_h = if has_client {
+                client.bottom - client.top
+            } else {
+                0
+            };
+            if !should_layout_on_size(kind, cli_w, cli_h) {
+                return LRESULT(0);
+            }
             if kind == SIZE_MAXIMIZED || kind == SIZE_RESTORED {
-                ui::theme::apply_rounded_window_corners(hwnd);
+                toggle_thick_frame(hwnd, kind);
+                ui::theme::apply_window_dwm_frame(hwnd, kind != SIZE_MAXIMIZED);
             }
             if let Some(app) = get_app(hwnd) {
                 app.layout();
+                if kind == SIZE_RESTORED || kind == SIZE_MAXIMIZED {
+                    app.refresh_active_webview();
+                }
             }
             LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            let active_state = (wparam.0 & 0xFFFF) as u32;
+            if active_state == WA_INACTIVE {
+                if let Some(app) = get_app(hwnd) {
+                    app.on_window_deactivated(HWND(lparam.0 as *mut core::ffi::c_void));
+                }
+            } else {
+                let is_iconic = unsafe { IsIconic(hwnd) }.as_bool();
+                if should_refresh_on_activate(wparam.0, is_iconic) {
+                    if let Some(app) = get_app(hwnd) {
+                        app.refresh_active_webview();
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOVE => {
             if let Some(app) = get_app(hwnd) {
@@ -379,23 +426,50 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DPICHANGED => {
             let new_dpi = u32::from((wparam.0 & 0xFFFF) as u16);
-            let rect_ptr = lparam.0 as *const RECT;
-            if !rect_ptr.is_null() {
-                let rect = unsafe { *rect_ptr };
-                let _ = unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        None,
-                        rect.left,
-                        rect.top,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                };
+            let is_iconic = unsafe { IsIconic(hwnd) }.as_bool();
+            let is_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+            if !is_iconic && !is_zoomed {
+                let rect_ptr = lparam.0 as *const RECT;
+                if !rect_ptr.is_null() {
+                    let rect = unsafe { *rect_ptr };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
+            }
+            if !is_iconic {
+                ui::theme::apply_window_dwm_frame(hwnd, !is_zoomed);
             }
             if let Some(app) = get_app(hwnd) {
                 app.on_dpi_changed(new_dpi);
+                if is_zoomed && !is_iconic {
+                    let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_FRAMECHANGED
+                                | SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOZORDER
+                                | SWP_NOACTIVATE,
+                        )
+                    };
+                    app.layout();
+                    app.refresh_active_webview();
+                }
             }
             LRESULT(0)
         }
@@ -403,7 +477,7 @@ unsafe extern "system" fn wnd_proc(
             if let Some(app) = get_app(hwnd) {
                 return app.erase_background(HDC(wparam.0 as *mut core::ffi::c_void));
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            LRESULT(1)
         }
         WM_CTLCOLOREDIT => {
             if let Some(app) = get_app(hwnd) {
@@ -493,6 +567,51 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+fn compute_style_for_size_kind(current_style: u32, size_kind: u32) -> Option<u32> {
+    let thick = WS_THICKFRAME.0;
+    let next = if size_kind == SIZE_MAXIMIZED {
+        (current_style & !thick) | WS_POPUP.0
+    } else if size_kind == SIZE_RESTORED {
+        current_style | thick
+    } else {
+        return None;
+    };
+    if next == current_style {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+fn toggle_thick_frame(hwnd: HWND, size_kind: u32) {
+    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let Some(next) = compute_style_for_size_kind(current, size_kind) else {
+        return;
+    };
+    unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, next as isize) };
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
+fn should_layout_on_size(size_kind: u32, cli_w: i32, cli_h: i32) -> bool {
+    size_kind != SIZE_MINIMIZED && cli_w > 0 && cli_h > 0
+}
+
+fn should_refresh_on_activate(wparam: usize, is_iconic: bool) -> bool {
+    let activation = wparam & 0xFFFF;
+    let f_minimized = (wparam >> 16) & 0xFFFF;
+    activation != WA_INACTIVE as usize && f_minimized == 0 && !is_iconic
+}
+
 fn effective_maximized_work_area(mi: MONITORINFO) -> RECT {
     let mut work = mi.rcWork;
     // Leave a 2px bottom edge when Auto-Hide sets rcWork == rcMonitor so Windows
@@ -524,48 +643,6 @@ fn apply_minmax_constraints(hwnd: HWND, info: &mut MINMAXINFO) {
         info.ptMaxSize.x = work.right - work.left;
         info.ptMaxSize.y = work.bottom - work.top;
     }
-}
-
-fn maximized_client_rect(work: RECT, inset: i32) -> RECT {
-    RECT {
-        left: work.left + inset,
-        top: work.top + inset,
-        right: (work.right - inset).max(work.left + inset + 1),
-        bottom: (work.bottom - inset).max(work.top + inset + 1),
-    }
-}
-
-fn paint_maximized_inset(hwnd: HWND, effective: ui::theme::EffectiveTheme) {
-    let mut win_rect = RECT::default();
-    let mut cli_rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err()
-        || unsafe { GetClientRect(hwnd, &mut cli_rect) }.is_err()
-    {
-        return;
-    }
-    let mut cli_origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
-    if !unsafe { ClientToScreen(hwnd, &mut cli_origin) }.as_bool() {
-        return;
-    }
-    let hdc = unsafe { GetWindowDC(Some(hwnd)) };
-    if hdc.0.is_null() {
-        return;
-    }
-
-    let left = cli_origin.x - win_rect.left;
-    let top = cli_origin.y - win_rect.top;
-    let right = left + (cli_rect.right - cli_rect.left);
-    let bottom = top + (cli_rect.bottom - cli_rect.top);
-    unsafe { ExcludeClipRect(hdc, left, top, right, bottom) };
-
-    let win_w = (win_rect.right - win_rect.left).max(1) as f32;
-    let win_h = (win_rect.bottom - win_rect.top).max(1) as f32;
-    if let Some(canvas) = ui::draw::GraphicsCanvas::from_hdc(hdc) {
-        let palette = ui::theme_palette::palette_for(effective);
-        canvas.fill_rect_gradient([0.0, 0.0, win_w, win_h], &palette.toolbar_gradient);
-    }
-
-    unsafe { ReleaseDC(Some(hwnd), hdc) };
 }
 
 fn hit_test_borderless(hwnd: HWND, lparam: LPARAM) -> LRESULT {
@@ -641,10 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn maximized_inset_uses_work_area_with_taskbar_gap() {
-        // Intentionally inset from rcWork (not rcMonitor) and constrain WM_GETMINMAXINFO
-        // to rcWork so the maximized WS_POPUP frame stops above the taskbar and keeps
-        // taskbar clicks, hover, Auto-Hide, and Aero Peek working.
+    fn maximized_client_fills_work_area_without_taskbar_overlap() {
         let mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             rcMonitor: RECT {
@@ -662,11 +736,11 @@ mod tests {
             dwFlags: 0,
         };
         let work = effective_maximized_work_area(mi);
-        let r = maximized_client_rect(work, 6);
-        assert_eq!(r.left - work.left, 6);
-        assert_eq!(r.top - work.top, 6);
-        assert_eq!(work.right - r.right, 6);
-        assert_eq!(work.bottom - r.bottom, 6);
+        assert_eq!(work.left - mi.rcWork.left, 0);
+        assert_eq!(work.top - mi.rcWork.top, 0);
+        assert_eq!(mi.rcWork.right - work.right, 0);
+        assert_eq!(mi.rcWork.bottom - work.bottom, 0);
+        assert!(work.bottom <= 1032);
     }
 
     #[test]
@@ -685,5 +759,59 @@ mod tests {
         };
         let work = effective_maximized_work_area(mi);
         assert_eq!(work.bottom, 1078);
+    }
+
+    #[test]
+    fn skips_layout_and_activate_refresh_when_minimized() {
+        assert!(!should_layout_on_size(SIZE_MINIMIZED, 160, 28));
+        assert!(!should_layout_on_size(SIZE_MINIMIZED, 0, 0));
+        assert!(!should_layout_on_size(SIZE_RESTORED, 0, 0));
+        assert!(should_layout_on_size(SIZE_RESTORED, 1200, 800));
+        assert!(should_layout_on_size(SIZE_MAXIMIZED, 1920, 1032));
+
+        assert!(!should_refresh_on_activate(0, false)); // WA_INACTIVE
+        assert!(!should_refresh_on_activate(1 | (1 << 16), false)); // WA_ACTIVE with fMinimized
+        assert!(!should_refresh_on_activate(1, true)); // IsIconic
+        assert!(should_refresh_on_activate(1, false)); // Restored active
+    }
+
+    #[test]
+    fn secondary_monitor_offset_work_area_preserves_top_and_size() {
+        let mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT {
+                left: 1920,
+                top: 58,
+                right: 2944,
+                bottom: 826,
+            },
+            rcWork: RECT {
+                left: 1920,
+                top: 58,
+                right: 2944,
+                bottom: 778,
+            },
+            dwFlags: 0,
+        };
+        let work = effective_maximized_work_area(mi);
+        assert_eq!(work.left, 1920);
+        assert_eq!(work.top, 58);
+        assert_eq!(work.right, 2944);
+        assert_eq!(work.bottom, 778);
+    }
+
+    #[test]
+    fn thick_frame_toggles_cleanly_between_maximized_and_restored() {
+        let base = (WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU).0;
+        let max_style =
+            compute_style_for_size_kind(base, SIZE_MAXIMIZED).expect("drop thick frame");
+        assert_eq!(max_style & WS_THICKFRAME.0, 0);
+        assert_ne!(max_style & WS_POPUP.0, 0);
+        assert_eq!(compute_style_for_size_kind(max_style, SIZE_MAXIMIZED), None);
+
+        let rest_style =
+            compute_style_for_size_kind(max_style, SIZE_RESTORED).expect("restore thick frame");
+        assert_ne!(rest_style & WS_THICKFRAME.0, 0);
+        assert_eq!(compute_style_for_size_kind(rest_style, SIZE_RESTORED), None);
     }
 }

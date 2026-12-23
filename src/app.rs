@@ -3,25 +3,41 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS;
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LRESULT};
-use windows::Win32::Graphics::Gdi::HDC;
-use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, MessageBoxW, MB_ICONERROR, MB_OK};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, HDC};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, DispatchMessageW, GetAncestor, GetMessageW, IsIconic, IsWindow, MessageBoxW,
+    TranslateMessage, GA_ROOT, MB_ICONERROR, MB_OK, MSG, SW_SHOWNORMAL,
+};
 
 use crate::config::{webview_user_data_dir, Config, Theme};
 use crate::error_page::render_error_page;
+use crate::extensions::{
+    load_extensions, remove_extension_files, resolve_launch_target, resolve_options_url,
+    resolve_popup_url, save_extensions, ExtensionEntry, ExtensionLaunchTarget,
+};
+use crate::newtab::render_newtab_page;
+use crate::ui::extension_popup_window::ExtensionPopupWindow;
+use crate::ui::extensions_dialog::show_extensions_dialog;
+use crate::ui::extensions_popup::ExtensionsPopup;
+use crate::ui::popup_menu::{PopupMenu, PopupOption};
 use crate::ui::settings_dialog::show_settings_dialog;
 use crate::ui::tab_bar::TabBarItem;
 use crate::ui::theme::EffectiveTheme;
 use crate::ui::toolbar::{
-    ID_BTN_BACK, ID_BTN_FORWARD, ID_BTN_HOME, ID_BTN_MENU, ID_BTN_RELOAD, ID_BTN_STOP,
+    ID_BTN_BACK, ID_BTN_EXTENSIONS, ID_BTN_FORWARD, ID_BTN_HOME, ID_BTN_MENU, ID_BTN_PINNED_BASE,
+    ID_BTN_PINNED_CTX_BASE, ID_BTN_PINNED_OVERFLOW, ID_BTN_RELOAD, ID_BTN_STOP, MAX_PINNED_SLOTS,
 };
 use crate::ui::{
-    Ui, ID_MENU_ABOUT, ID_MENU_EXIT, ID_MENU_NEW_PRIVATE, ID_MENU_NEW_TAB, ID_MENU_SETTINGS,
+    Ui, ID_MENU_ABOUT, ID_MENU_EXIT, ID_MENU_EXTENSIONS, ID_MENU_NEW_PRIVATE, ID_MENU_NEW_TAB,
+    ID_MENU_SETTINGS,
 };
-use crate::util::{resolve_navigation_target, set_window_text, to_wide};
+use crate::util::{is_newtab_url, resolve_navigation_target, set_window_text, to_wide, NEWTAB_URL};
 use crate::webview::{
-    BrowserWebView, NavigationState, PreferredColorScheme, Shortcut, WebViewCallbacks,
+    BrowserWebView, EnvironmentExtensions, NavigationState, PreferredColorScheme, Shortcut,
+    StartupExtensionSync, WebViewCallbacks,
 };
 
 pub const ID_ACCEL_FOCUS_ADDRESS: u16 = 3001;
@@ -36,6 +52,7 @@ pub const ID_ACCEL_CLOSE_TAB: u16 = 3008;
 pub const ID_ACCEL_NEXT_TAB: u16 = 3009;
 pub const ID_ACCEL_PREV_TAB: u16 = 3010;
 pub const ID_ACCEL_TAB_BASE: u16 = 3011; // 3011..=3019 for Ctrl+1..=Ctrl+9
+pub const ID_ACCEL_EXTENSIONS: u16 = 3020;
 
 pub struct Tab {
     pub id: u64,
@@ -54,6 +71,9 @@ pub struct App {
     tabs: RefCell<Vec<Tab>>,
     active_tab_id: Cell<u64>,
     next_tab_id: Cell<u64>,
+    extensions: Rc<RefCell<Vec<ExtensionEntry>>>,
+    startup_ext_synced: Cell<bool>,
+    ext_popup_overlay: RefCell<Option<ExtensionPopupWindow>>,
     on_new_window: Rc<dyn Fn(bool)>,
 }
 
@@ -66,6 +86,7 @@ impl App {
     ) -> Result<Rc<Self>> {
         let theme_setting = config.borrow().theme;
         let ui = Ui::create(hwnd, theme_setting)?;
+        let extensions = Rc::new(RefCell::new(load_extensions().unwrap_or_default()));
         let app = Rc::new(Self {
             hwnd,
             is_private,
@@ -74,19 +95,21 @@ impl App {
             tabs: RefCell::new(Vec::new()),
             active_tab_id: Cell::new(0),
             next_tab_id: Cell::new(1),
+            extensions,
+            startup_ext_synced: Cell::new(false),
+            ext_popup_overlay: RefCell::new(None),
             on_new_window,
         });
 
         set_window_text(hwnd, &format_window_title("", is_private));
+        app.sync_toolbar_extensions();
         app.layout();
-        let homepage = app.config.borrow().homepage.clone();
-        app.new_tab(&homepage)?;
+        app.new_tab(NEWTAB_URL)?;
         Ok(app)
     }
 
     pub fn new_homepage_tab(self: &Rc<Self>) {
-        let homepage = self.config.borrow().homepage.clone();
-        if let Err(err) = self.new_tab(&homepage) {
+        if let Err(err) = self.new_tab(NEWTAB_URL) {
             self.show_error(&format!("Failed to open new tab: {err:#}"));
         }
     }
@@ -98,16 +121,73 @@ impl App {
         let user_data_dir = webview_user_data_dir().ok();
         let initial_scheme = to_webview_color_scheme(self.ui.borrow().effective_theme());
         let callbacks = self.build_tab_callbacks(tab_id);
+        let shared_env = self
+            .tabs
+            .borrow()
+            .first()
+            .and_then(|t| t.webview.environment());
 
         let bounds = self.ui.borrow().webview_bounds(self.hwnd);
-        let wv = BrowserWebView::create(
-            self.hwnd,
-            user_data_dir,
-            initial_url.to_string(),
-            initial_scheme,
-            self.is_private,
-            callbacks,
-        )?;
+        let startup_sync: Option<StartupExtensionSync> = if !self.startup_ext_synced.get() {
+            self.startup_ext_synced.set(true);
+            let entries = self.extensions.borrow().clone();
+            if entries.is_empty() {
+                None
+            } else {
+                let exts_ref = Rc::clone(&self.extensions);
+                let app_weak = Rc::downgrade(self);
+                Some((
+                    entries,
+                    Rc::new(move |updated| {
+                        *exts_ref.borrow_mut() = updated.clone();
+                        if let Err(err) = save_extensions(&updated) {
+                            if let Some(app) = app_weak.upgrade() {
+                                app.show_error(&format!(
+                                    "Failed to save extensions manifest: {err:#}"
+                                ));
+                            }
+                        } else if let Some(app) = app_weak.upgrade() {
+                            app.sync_toolbar_extensions();
+                        }
+                    }),
+                ))
+            }
+        } else {
+            None
+        };
+
+        let is_newtab = is_newtab_url(initial_url);
+        let wv = if is_newtab {
+            let html = {
+                let cfg = self.config.borrow();
+                render_newtab_page(
+                    &cfg.newtab_links,
+                    self.ui.borrow().effective_theme(),
+                    self.is_private,
+                )
+            };
+            BrowserWebView::create_with_newtab(
+                self.hwnd,
+                user_data_dir,
+                shared_env,
+                html,
+                initial_scheme,
+                self.is_private,
+                startup_sync,
+                callbacks,
+            )?
+        } else {
+            BrowserWebView::create_with_shared_env(
+                self.hwnd,
+                user_data_dir,
+                shared_env,
+                initial_url.to_string(),
+                initial_scheme,
+                self.is_private,
+                startup_sync,
+                callbacks,
+            )?
+        };
         wv.set_bounds(bounds.left, bounds.top, bounds.right, bounds.bottom);
 
         let prev_active = self.active_tab_id.get();
@@ -120,10 +200,18 @@ impl App {
 
         self.tabs.borrow_mut().push(Tab {
             id: tab_id,
-            title: String::new(),
-            url: initial_url.to_string(),
+            title: if is_newtab {
+                "New Tab".to_string()
+            } else {
+                String::new()
+            },
+            url: if is_newtab {
+                NEWTAB_URL.to_string()
+            } else {
+                initial_url.to_string()
+            },
             webview: wv,
-            is_loading: true,
+            is_loading: !is_newtab,
             last_failed_url: None,
         });
 
@@ -141,6 +229,7 @@ impl App {
         let app_msg = Rc::downgrade(self);
         let app_focus = Rc::downgrade(self);
         let app_shortcut = Rc::downgrade(self);
+        let app_got_focus = Rc::downgrade(self);
 
         WebViewCallbacks {
             on_ready: Rc::new(move || {
@@ -188,6 +277,12 @@ impl App {
                     app.handle_shortcut(shortcut);
                 }
             }),
+            on_got_focus: Some(Rc::new(move || {
+                if let Some(app) = app_got_focus.upgrade() {
+                    app.dismiss_extension_popup();
+                }
+            })),
+            on_lost_focus: None,
         }
     }
 
@@ -210,7 +305,10 @@ impl App {
             }
         }
         if self.active_tab_id.get() == tab_id {
-            self.ui.borrow().toolbar.set_address_text(&url, false);
+            self.ui
+                .borrow()
+                .toolbar
+                .set_address_text(format_address_display(&url), false);
         }
     }
 
@@ -240,6 +338,7 @@ impl App {
     }
 
     pub fn switch_to_tab(&self, tab_id: u64) {
+        self.dismiss_extension_popup();
         let old_id = self.active_tab_id.get();
         let bounds = self.ui.borrow().webview_bounds(self.hwnd);
 
@@ -266,7 +365,7 @@ impl App {
         self.ui
             .borrow()
             .toolbar
-            .set_address_text(&target_info.0, true);
+            .set_address_text(format_address_display(&target_info.0), true);
         self.ui
             .borrow()
             .toolbar
@@ -352,6 +451,9 @@ impl App {
     }
 
     pub fn layout(&self) {
+        if unsafe { IsIconic(self.hwnd) }.as_bool() {
+            return;
+        }
         let active_id = self.active_tab_id.get();
         let tabs = self.tabs.borrow();
         let active_wv = tabs.iter().find(|t| t.id == active_id).map(|t| &t.webview);
@@ -364,11 +466,40 @@ impl App {
     }
 
     pub fn on_window_moved(&self) {
+        self.dismiss_extension_popup();
         let active_id = self.active_tab_id.get();
         let tabs = self.tabs.borrow();
         if let Some(tab) = tabs.iter().find(|t| t.id == active_id) {
             tab.webview.notify_position_changed();
         }
+    }
+
+    pub fn on_window_deactivated(&self, activating_hwnd: HWND) {
+        let keep_open = if let Some(overlay) = self.ext_popup_overlay.borrow().as_ref() {
+            let popup = overlay.hwnd();
+            !activating_hwnd.0.is_null()
+                && (activating_hwnd == popup
+                    || unsafe { GetAncestor(activating_hwnd, GA_ROOT) } == popup)
+        } else {
+            return;
+        };
+        if !keep_open {
+            self.dismiss_extension_popup();
+        }
+    }
+
+    pub fn dismiss_extension_popup(&self) {
+        if let Some(overlay) = self.ext_popup_overlay.borrow_mut().take() {
+            overlay.close();
+        }
+    }
+
+    pub fn extension_popup_hwnd(&self) -> Option<HWND> {
+        self.ext_popup_overlay.borrow().as_ref().map(|o| o.hwnd())
+    }
+
+    pub fn toolbar_hwnd(&self) -> HWND {
+        self.ui.borrow().toolbar.hwnd
     }
 
     pub fn on_system_theme_changed(&self) {
@@ -381,8 +512,37 @@ impl App {
         self.ui.borrow().erase_background(self.hwnd, hdc)
     }
 
-    pub fn effective_theme(&self) -> EffectiveTheme {
-        self.ui.borrow().effective_theme()
+    pub fn refresh_active_webview(&self) {
+        if unsafe { IsIconic(self.hwnd) }.as_bool() {
+            return;
+        }
+        let active_id = self.active_tab_id.get();
+        let (bounds, tab_bar_hwnd, toolbar_hwnd) = {
+            let ui = self.ui.borrow();
+            (
+                ui.webview_bounds(self.hwnd),
+                ui.tab_bar.hwnd,
+                ui.toolbar.hwnd,
+            )
+        };
+        if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
+            return;
+        }
+        {
+            let tabs = self.tabs.borrow();
+            for tab in tabs.iter() {
+                if tab.id == active_id {
+                    tab.webview
+                        .set_bounds(bounds.left, bounds.top, bounds.right, bounds.bottom);
+                    tab.webview.notify_position_changed();
+                    tab.webview.set_visible(true);
+                } else {
+                    tab.webview.set_visible(false);
+                }
+            }
+        }
+        let _ = unsafe { InvalidateRect(Some(tab_bar_hwnd), None, false) };
+        let _ = unsafe { InvalidateRect(Some(toolbar_hwnd), None, false) };
     }
 
     pub fn handle_ctlcolor_edit(&self, hdc: HDC) -> LRESULT {
@@ -418,6 +578,42 @@ impl App {
     }
 
     fn navigate_tab(&self, tab_id: u64, url: &str) {
+        if is_newtab_url(url) {
+            let html = {
+                let cfg = self.config.borrow();
+                render_newtab_page(
+                    &cfg.newtab_links,
+                    self.ui.borrow().effective_theme(),
+                    self.is_private,
+                )
+            };
+            {
+                let mut tabs = self.tabs.borrow_mut();
+                if let Some(tab) = tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.last_failed_url = None;
+                    tab.url = NEWTAB_URL.to_string();
+                    tab.title = "New Tab".to_string();
+                    tab.is_loading = false;
+                }
+            }
+            if self.active_tab_id.get() == tab_id {
+                self.ui.borrow().toolbar.set_address_text("", true);
+                set_window_text(self.hwnd, &format_window_title("New Tab", self.is_private));
+            }
+            self.sync_tab_bar();
+            let err_msg = {
+                let tabs = self.tabs.borrow();
+                tabs.iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|tab| tab.webview.navigate_to_newtab(&html).err())
+                    .map(|e| e.to_string())
+            };
+            if let Some(msg) = err_msg {
+                self.show_error(&msg);
+            }
+            return;
+        }
+
         {
             let mut tabs = self.tabs.borrow_mut();
             if let Some(tab) = tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -489,6 +685,26 @@ impl App {
             if let Some(url) = retry_url {
                 self.navigate_tab(tab_id, &url);
             }
+        } else if let Some(query) = msg.strip_prefix("search:") {
+            let search_engine = self.config.borrow().search_engine.clone();
+            if let Some(target) = resolve_navigation_target(query, &search_engine) {
+                self.navigate_tab(tab_id, &target);
+                self.focus_webview();
+            }
+        } else if let Some(raw_url) = msg.strip_prefix("navigate:") {
+            let search_engine = self.config.borrow().search_engine.clone();
+            if let Some(target) = resolve_navigation_target(raw_url, &search_engine) {
+                self.navigate_tab(tab_id, &target);
+                self.focus_webview();
+            }
+        } else if msg == "set_homepage" {
+            {
+                let mut cfg = self.config.borrow_mut();
+                cfg.homepage = NEWTAB_URL.to_string();
+                if let Err(err) = cfg.save() {
+                    self.show_error(&format!("Failed to save homepage: {err:#}"));
+                }
+            }
         }
     }
 
@@ -496,9 +712,19 @@ impl App {
         let active_id = self.active_tab_id.get();
         match shortcut {
             Shortcut::Reload => {
-                let tabs = self.tabs.borrow();
-                if let Some(tab) = tabs.iter().find(|t| t.id == active_id) {
-                    let _ = tab.webview.reload();
+                let is_nt = {
+                    let tabs = self.tabs.borrow();
+                    tabs.iter()
+                        .find(|t| t.id == active_id)
+                        .is_some_and(|t| is_newtab_url(&t.url))
+                };
+                if is_nt {
+                    self.navigate_tab(active_id, NEWTAB_URL);
+                } else {
+                    let tabs = self.tabs.borrow();
+                    if let Some(tab) = tabs.iter().find(|t| t.id == active_id) {
+                        let _ = tab.webview.reload();
+                    }
                 }
             }
             Shortcut::Back => {
@@ -519,6 +745,8 @@ impl App {
             Shortcut::NextTab => self.cycle_tab(1),
             Shortcut::PrevTab => self.cycle_tab(-1),
             Shortcut::SelectTab(idx) => self.select_tab_by_digit(idx),
+            Shortcut::OpenExtensions => self.open_extensions(),
+            Shortcut::Escape => self.dismiss_extension_popup(),
             #[cfg(debug_assertions)]
             Shortcut::OpenDevTools => {
                 let tabs = self.tabs.borrow();
@@ -530,6 +758,11 @@ impl App {
     }
 
     pub fn handle_command(self: &Rc<Self>, id: u16) {
+        let is_pinned_click =
+            (ID_BTN_PINNED_BASE..ID_BTN_PINNED_BASE + MAX_PINNED_SLOTS as u16).contains(&id);
+        if !is_pinned_click {
+            self.dismiss_extension_popup();
+        }
         let active_id = self.active_tab_id.get();
         match id {
             ID_BTN_BACK | ID_ACCEL_BACK => self.handle_shortcut(Shortcut::Back),
@@ -546,6 +779,7 @@ impl App {
             idx if (ID_ACCEL_TAB_BASE..ID_ACCEL_TAB_BASE + 9).contains(&idx) => {
                 self.handle_shortcut(Shortcut::SelectTab(usize::from(idx - ID_ACCEL_TAB_BASE)));
             }
+            ID_ACCEL_EXTENSIONS => self.handle_shortcut(Shortcut::OpenExtensions),
             #[cfg(debug_assertions)]
             ID_ACCEL_DEVTOOLS => self.handle_shortcut(Shortcut::OpenDevTools),
             ID_BTN_HOME => {
@@ -575,9 +809,22 @@ impl App {
                 };
                 Ui::show_menu_with(self.hwnd, anchor, effective, dpi);
             }
+            ID_BTN_EXTENSIONS => self.open_extensions_popup(),
+            ID_BTN_PINNED_OVERFLOW => self.open_extensions_popup(),
+            cmd if (ID_BTN_PINNED_BASE..ID_BTN_PINNED_BASE + MAX_PINNED_SLOTS as u16)
+                .contains(&cmd) =>
+            {
+                self.launch_pinned_extension(usize::from(cmd - ID_BTN_PINNED_BASE));
+            }
+            cmd if (ID_BTN_PINNED_CTX_BASE..ID_BTN_PINNED_CTX_BASE + MAX_PINNED_SLOTS as u16)
+                .contains(&cmd) =>
+            {
+                self.open_pinned_context_menu(usize::from(cmd - ID_BTN_PINNED_CTX_BASE));
+            }
             id if u32::from(id) == ID_MENU_NEW_TAB => self.new_homepage_tab(),
             id if u32::from(id) == ID_MENU_NEW_PRIVATE => (self.on_new_window)(true),
             id if u32::from(id) == ID_MENU_SETTINGS => self.open_settings(),
+            id if u32::from(id) == ID_MENU_EXTENSIONS => self.open_extensions(),
             id if u32::from(id) == ID_MENU_ABOUT => Ui::show_about(self.hwnd),
             id if u32::from(id) == ID_MENU_EXIT => {
                 let _ = unsafe { DestroyWindow(self.hwnd) };
@@ -601,16 +848,323 @@ impl App {
         self.apply_theme();
     }
 
+    fn open_extensions(&self) {
+        let effective = self.ui.borrow().effective_theme();
+        let active_id = self.active_tab_id.get();
+        let active_webview = {
+            let tabs = self.tabs.borrow();
+            tabs.iter()
+                .find(|t| t.id == active_id)
+                .map(|t| t.webview.clone())
+        };
+        let mut entries = load_extensions().unwrap_or_else(|_| self.extensions.borrow().clone());
+        show_extensions_dialog(self.hwnd, active_webview, &mut entries, effective);
+        *self.extensions.borrow_mut() = entries;
+        self.sync_toolbar_extensions();
+    }
+
+    fn open_extensions_popup(&self) {
+        let (anchor, effective, dpi) = {
+            let ui = self.ui.borrow();
+            (
+                ui.toolbar.extensions_button_screen_rect(),
+                ui.effective_theme(),
+                ui.dpi(),
+            )
+        };
+        let active_id = self.active_tab_id.get();
+        let active_webview = {
+            let tabs = self.tabs.borrow();
+            tabs.iter()
+                .find(|t| t.id == active_id)
+                .map(|t| t.webview.clone())
+        };
+        let mut entries = load_extensions().unwrap_or_else(|_| self.extensions.borrow().clone());
+        let open_manage = ExtensionsPopup::show(
+            self.hwnd,
+            anchor,
+            active_webview,
+            &mut entries,
+            effective,
+            dpi,
+        );
+        *self.extensions.borrow_mut() = entries;
+        self.sync_toolbar_extensions();
+        if open_manage {
+            self.open_extensions();
+        }
+    }
+
+    fn sync_toolbar_extensions(&self) {
+        let entries = self.extensions.borrow();
+        if self.is_private {
+            let disabled: Vec<ExtensionEntry> = entries
+                .iter()
+                .cloned()
+                .map(|mut e| {
+                    e.enabled = false;
+                    e
+                })
+                .collect();
+            self.ui.borrow().toolbar.set_pinned_extensions(&disabled);
+        } else {
+            self.ui.borrow().toolbar.set_pinned_extensions(&entries);
+        }
+    }
+
+    fn launch_pinned_extension(self: &Rc<Self>, slot_idx: usize) {
+        if self.is_private {
+            return;
+        }
+        let already_same = self
+            .ext_popup_overlay
+            .borrow()
+            .as_ref()
+            .is_some_and(|o| o.slot_idx() == slot_idx);
+        self.dismiss_extension_popup();
+        if already_same {
+            return;
+        }
+
+        let entries = load_extensions().unwrap_or_else(|_| self.extensions.borrow().clone());
+        let Some(entry) = entries.iter().filter(|e| e.pinned).nth(slot_idx).cloned() else {
+            return;
+        };
+        if !entry.enabled {
+            return;
+        }
+
+        if let Some(popup_url) = resolve_popup_url(&entry) {
+            self.open_extension_popup_overlay(slot_idx, &popup_url);
+            return;
+        }
+
+        match resolve_launch_target(&entry) {
+            Some(ExtensionLaunchTarget::Url(url)) => self.open_extension_url(&url),
+            Some(ExtensionLaunchTarget::Folder(dir)) => {
+                let wide_dir = to_wide(&dir.to_string_lossy());
+                unsafe {
+                    ShellExecuteW(
+                        Some(self.hwnd),
+                        w!("open"),
+                        PCWSTR(wide_dir.as_ptr()),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    );
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn open_extension_popup_overlay(self: &Rc<Self>, slot_idx: usize, popup_url: &str) {
+        let (anchor, effective, dpi) = {
+            let ui = self.ui.borrow();
+            let Some(anchor) = ui.toolbar.pinned_button_screen_rect(slot_idx) else {
+                self.open_extension_url(popup_url);
+                return;
+            };
+            (anchor, ui.effective_theme(), ui.dpi())
+        };
+
+        let active_id = self.active_tab_id.get();
+        let shared_env = {
+            let tabs = self.tabs.borrow();
+            tabs.iter()
+                .find(|t| t.id == active_id)
+                .or_else(|| tabs.first())
+                .and_then(|t| t.webview.environment())
+        };
+        let scheme = to_webview_color_scheme(effective);
+
+        let app_dismiss = Rc::downgrade(self);
+        let on_dismiss = Rc::new(move || {
+            if let Some(app) = app_dismiss.upgrade() {
+                let _ = app.ext_popup_overlay.borrow_mut().take();
+            }
+        });
+        let app_fallback = Rc::downgrade(self);
+        let on_fallback = Rc::new(move |url: String| {
+            if let Some(app) = app_fallback.upgrade() {
+                app.open_extension_url(&url);
+            }
+        });
+
+        match ExtensionPopupWindow::create(
+            self.hwnd,
+            slot_idx,
+            anchor,
+            popup_url.to_string(),
+            shared_env,
+            scheme,
+            effective,
+            dpi,
+            on_dismiss,
+            on_fallback,
+        ) {
+            Ok(overlay) => {
+                *self.ext_popup_overlay.borrow_mut() = Some(overlay);
+            }
+            Err(_) => {
+                self.open_extension_url(popup_url);
+            }
+        }
+    }
+
+    fn open_extension_url(self: &Rc<Self>, target_url: &str) {
+        let normalized = target_url.trim_end_matches('/');
+        let existing_id = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.url.trim_end_matches('/').eq_ignore_ascii_case(normalized))
+            .map(|t| t.id);
+
+        if let Some(tab_id) = existing_id {
+            self.switch_to_tab(tab_id);
+        } else if let Err(err) = self.new_tab(target_url) {
+            self.show_error(&format!("Failed to open extension page: {err:#}"));
+        }
+    }
+
+    fn open_pinned_context_menu(self: &Rc<Self>, slot_idx: usize) {
+        if self.is_private {
+            return;
+        }
+        let (anchor, effective, dpi) = {
+            let ui = self.ui.borrow();
+            let Some(anchor) = ui.toolbar.pinned_button_screen_rect(slot_idx) else {
+                return;
+            };
+            (anchor, ui.effective_theme(), ui.dpi())
+        };
+
+        let mut entries = load_extensions().unwrap_or_else(|_| self.extensions.borrow().clone());
+        let Some((entry_idx, entry)) = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.pinned)
+            .nth(slot_idx)
+            .map(|(idx, e)| (idx, e.clone()))
+        else {
+            return;
+        };
+
+        let mut options = Vec::new();
+        if entry.has_popup && entry.enabled {
+            options.push(PopupOption {
+                id: 1,
+                label: "Open popup",
+                selected: false,
+            });
+        }
+        if entry.has_options && entry.enabled {
+            options.push(PopupOption {
+                id: 2,
+                label: "Open options",
+                selected: false,
+            });
+        }
+        options.push(PopupOption {
+            id: 3,
+            label: "Unpin from toolbar",
+            selected: false,
+        });
+        options.push(PopupOption {
+            id: 4,
+            label: "Remove extension",
+            selected: false,
+        });
+
+        let card_w = (196 * dpi as i32) / 96;
+        let Some(choice) =
+            PopupMenu::show_picker(self.hwnd, anchor, card_w, effective, dpi, &options)
+        else {
+            return;
+        };
+
+        match choice {
+            1 => {
+                if let Some(url) = resolve_popup_url(&entry) {
+                    self.open_extension_url(&url);
+                }
+            }
+            2 => {
+                if let Some(url) = resolve_options_url(&entry) {
+                    self.open_extension_url(&url);
+                }
+            }
+            3 => {
+                if let Some(target) = entries.get_mut(entry_idx) {
+                    target.pinned = false;
+                }
+                if let Err(err) = save_extensions(&entries) {
+                    self.show_error(&format!("Failed to save extensions manifest: {err:#}"));
+                }
+                *self.extensions.borrow_mut() = entries;
+                self.sync_toolbar_extensions();
+            }
+            4 => {
+                let active_id = self.active_tab_id.get();
+                let active_webview = {
+                    let tabs = self.tabs.borrow();
+                    tabs.iter()
+                        .find(|t| t.id == active_id)
+                        .map(|t| t.webview.clone())
+                };
+                if let Some(wv) = active_webview {
+                    let flag = Rc::new(Cell::new(false));
+                    let flag_cb = Rc::clone(&flag);
+                    EnvironmentExtensions::remove_extension(&wv, &entry.id, move |_| {
+                        flag_cb.set(true);
+                    });
+                    let mut msg = MSG::default();
+                    while !flag.get() && unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+                        let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                        if res.0 <= 0 {
+                            break;
+                        }
+                        let _ = unsafe { TranslateMessage(&msg) };
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                }
+                let _ = remove_extension_files(&entry);
+                if entry_idx < entries.len() {
+                    entries.remove(entry_idx);
+                }
+                if let Err(err) = save_extensions(&entries) {
+                    self.show_error(&format!("Failed to save extensions manifest: {err:#}"));
+                }
+                *self.extensions.borrow_mut() = entries;
+                self.sync_toolbar_extensions();
+            }
+            _ => {}
+        }
+    }
+
     fn apply_theme(&self) {
         let theme_setting = self.config.borrow().theme;
         let effective = self.ui.borrow_mut().apply_theme(self.hwnd, theme_setting);
         let scheme = to_webview_color_scheme(effective);
+        if let Some(overlay) = self.ext_popup_overlay.borrow().as_ref() {
+            overlay.set_preferred_color_scheme(scheme);
+        }
+        let html = render_newtab_page(
+            &self.config.borrow().newtab_links,
+            effective,
+            self.is_private,
+        );
         for tab in self.tabs.borrow().iter() {
             tab.webview.set_preferred_color_scheme(scheme);
+            if is_newtab_url(&tab.url) {
+                let _ = tab.webview.navigate_to_newtab(&html);
+            }
         }
     }
 
     pub fn close(&self) {
+        self.dismiss_extension_popup();
         let tabs = std::mem::take(&mut *self.tabs.borrow_mut());
         self.active_tab_id.set(0);
         for tab in tabs {
@@ -629,6 +1183,14 @@ impl App {
                 MB_OK | MB_ICONERROR,
             );
         }
+    }
+}
+
+fn format_address_display(url: &str) -> &str {
+    if is_newtab_url(url) {
+        ""
+    } else {
+        url
     }
 }
 
@@ -672,7 +1234,19 @@ fn to_webview_color_scheme(effective: EffectiveTheme) -> PreferredColorScheme {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_window_title, next_tab_index, resolve_digit_tab_index};
+    use super::{
+        format_address_display, format_window_title, next_tab_index, resolve_digit_tab_index,
+    };
+
+    #[test]
+    fn formats_address_display_empty_on_newtab() {
+        assert_eq!(format_address_display("myna://newtab"), "");
+        assert_eq!(format_address_display("about:newtab"), "");
+        assert_eq!(
+            format_address_display("https://github.com/"),
+            "https://github.com/"
+        );
+    }
 
     #[test]
     fn formats_normal_and_private_titles() {

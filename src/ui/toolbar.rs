@@ -1,9 +1,10 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Once;
 
 use anyhow::{Context, Result};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -11,7 +12,10 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{
+    EM_SETCUEBANNER, EM_SETSEL, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTF_TRANSPARENT, TTM_ADDTOOLW,
+    TTM_DELTOOLW, TTM_NEWTOOLRECTW, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_RETURN,
@@ -22,11 +26,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetTimer,
     SetWindowLongPtrW, GWLP_USERDATA, HMENU, HTCLIENT, HTTRANSPARENT, IDC_ARROW, WM_APP, WM_CHAR,
     WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SETFONT,
-    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_TABSTOP, WS_VISIBLE,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETFOCUS, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
-use crate::ui::draw::{Glyph, GraphicsCanvas};
+use crate::extensions::{resolve_extension_icon_path, ExtensionEntry};
+use crate::ui::draw::{CachedBitmap, Glyph, GraphicsCanvas};
 use crate::ui::theme::EffectiveTheme;
 use crate::ui::theme_palette::{argb_to_colorref, lerp_argb, palette_for, scale_alpha};
 use crate::util::{get_window_text, set_window_text, to_wide};
@@ -39,6 +45,12 @@ pub const ID_BTN_HOME: u16 = 1004;
 pub const ID_BTN_STOP: u16 = 1005;
 pub const ID_EDIT_ADDRESS: u16 = 1006;
 pub const ID_BTN_MENU: u16 = 1007;
+pub const ID_BTN_EXTENSIONS: u16 = 1008;
+pub const ID_BTN_PINNED_BASE: u16 = 1100; // 1100..=1105
+pub const ID_BTN_PINNED_OVERFLOW: u16 = 1110;
+pub const ID_BTN_PINNED_CTX_BASE: u16 = 1120; // 1120..=1125
+pub const MAX_PINNED_SLOTS: usize = 6;
+const PINNED_TOOLTIP_UID_BASE: usize = 100;
 
 pub const WM_APP_NAVIGATE: u32 = WM_APP + 1;
 pub const WM_APP_FOCUS_ADDRESS: u32 = WM_APP + 2;
@@ -51,7 +63,9 @@ const HOVER_STEP: f32 = 16.0 / 120.0;
 
 static REGISTER_TOOLBAR_CLASS: Once = Once::new();
 
-const BUTTON_COUNT: usize = 6;
+const BUTTON_COUNT: usize = 7;
+const IDX_EXTENSIONS: usize = 5;
+const IDX_MENU: usize = 6;
 
 #[derive(Clone, Copy)]
 struct ButtonItem {
@@ -62,10 +76,27 @@ struct ButtonItem {
     enabled: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolbarHit {
+    Fixed(usize),
+    Pinned(usize),
+}
+
+struct PinnedSlot {
+    id: String,
+    cmd_id: u16,
+    ctx_cmd_id: Option<u16>,
+    enabled: bool,
+    is_overflow: bool,
+    rect: [f32; 4],
+    tooltip: String,
+}
+
 struct ToolbarState {
     main_hwnd: HWND,
     toolbar_hwnd: HWND,
     address_bar: HWND,
+    tooltip: HWND,
     effective: EffectiveTheme,
     edit_bg_brush: HBRUSH,
     dpi: u32,
@@ -76,9 +107,14 @@ struct ToolbarState {
     actions_island_rect: [f32; 4],
     lock_pos: [f32; 3],
     buttons: [ButtonItem; BUTTON_COUNT],
-    hovered: Option<usize>,
-    pressed: Option<usize>,
+    pinned_slots: Vec<PinnedSlot>,
+    icon_cache: HashMap<String, Option<CachedBitmap>>,
+    pinned_tooltip_texts: Vec<Vec<u16>>,
+    hovered: Option<ToolbarHit>,
+    pressed: Option<ToolbarHit>,
+    r_pressed: Option<usize>,
     hover_alpha: [f32; BUTTON_COUNT],
+    pinned_hover_alpha: [f32; MAX_PINNED_SLOTS],
     tracking_mouse: bool,
     nav_state: NavigationState,
 }
@@ -88,6 +124,7 @@ impl ToolbarState {
         main_hwnd: HWND,
         toolbar_hwnd: HWND,
         address_bar: HWND,
+        tooltip: HWND,
         effective: EffectiveTheme,
     ) -> Self {
         let palette = palette_for(effective);
@@ -129,6 +166,13 @@ impl ToolbarState {
                 enabled: false,
             },
             ButtonItem {
+                id: ID_BTN_EXTENSIONS,
+                glyph: Glyph::Puzzle,
+                is_accent: true,
+                rect: [0.0; 4],
+                enabled: true,
+            },
+            ButtonItem {
                 id: ID_BTN_MENU,
                 glyph: Glyph::Menu,
                 is_accent: true,
@@ -141,6 +185,7 @@ impl ToolbarState {
             main_hwnd,
             toolbar_hwnd,
             address_bar,
+            tooltip,
             effective,
             edit_bg_brush,
             dpi: 96,
@@ -151,12 +196,83 @@ impl ToolbarState {
             actions_island_rect: [0.0; 4],
             lock_pos: [0.0; 3],
             buttons,
+            pinned_slots: Vec::new(),
+            icon_cache: HashMap::new(),
+            pinned_tooltip_texts: Vec::new(),
             hovered: None,
             pressed: None,
+            r_pressed: None,
             hover_alpha: [0.0; BUTTON_COUNT],
+            pinned_hover_alpha: [0.0; MAX_PINNED_SLOTS],
             tracking_mouse: false,
             nav_state: NavigationState::default(),
         }
+    }
+
+    fn set_pinned_extensions(&mut self, entries: &[ExtensionEntry]) {
+        let pinned: Vec<&ExtensionEntry> = entries.iter().filter(|e| e.pinned).collect();
+        self.pinned_slots.clear();
+
+        let (visible_entries, has_overflow) = if pinned.len() > MAX_PINNED_SLOTS {
+            (&pinned[..MAX_PINNED_SLOTS - 1], true)
+        } else {
+            (pinned.as_slice(), false)
+        };
+
+        for (slot_idx, entry) in visible_entries.iter().enumerate() {
+            if !self.icon_cache.contains_key(&entry.id) {
+                let bmp = resolve_extension_icon_path(entry)
+                    .and_then(|path| CachedBitmap::from_file(&path));
+                self.icon_cache.insert(entry.id.clone(), bmp);
+            }
+            let tooltip = if entry.enabled {
+                format!("{} — {}", entry.name, entry.version)
+            } else {
+                "Disabled".to_string()
+            };
+            self.pinned_slots.push(PinnedSlot {
+                id: entry.id.clone(),
+                cmd_id: ID_BTN_PINNED_BASE + slot_idx as u16,
+                ctx_cmd_id: Some(ID_BTN_PINNED_CTX_BASE + slot_idx as u16),
+                enabled: entry.enabled,
+                is_overflow: false,
+                rect: [0.0; 4],
+                tooltip,
+            });
+        }
+
+        if has_overflow {
+            self.pinned_slots.push(PinnedSlot {
+                id: String::new(),
+                cmd_id: ID_BTN_PINNED_OVERFLOW,
+                ctx_cmd_id: None,
+                enabled: true,
+                is_overflow: true,
+                rect: [0.0; 4],
+                tooltip: "More extensions (Ctrl+Shift+E)".to_string(),
+            });
+        }
+
+        // Prune removed/unpinned bitmaps if cache grows beyond active set.
+        let active_ids: Vec<String> = self
+            .pinned_slots
+            .iter()
+            .filter(|s| !s.is_overflow)
+            .map(|s| s.id.clone())
+            .collect();
+        self.icon_cache.retain(|k, _| active_ids.contains(k));
+
+        self.hovered = None;
+        self.pressed = None;
+        self.r_pressed = None;
+        self.pinned_hover_alpha = [0.0; MAX_PINNED_SLOTS];
+
+        let w = self.width;
+        let dpi = self.dpi;
+        if w > 0 {
+            self.update_layout(w, dpi);
+        }
+        self.rebuild_pinned_tooltips();
     }
 
     fn set_theme(&mut self, effective: EffectiveTheme) {
@@ -176,10 +292,10 @@ impl ToolbarState {
 
         for (i, btn) in self.buttons.iter().enumerate() {
             if !btn.enabled {
-                if self.hovered == Some(i) {
+                if self.hovered == Some(ToolbarHit::Fixed(i)) {
                     self.hovered = None;
                 }
-                if self.pressed == Some(i) {
+                if self.pressed == Some(ToolbarHit::Fixed(i)) {
                     self.pressed = None;
                 }
                 self.hover_alpha[i] = 0.0;
@@ -213,19 +329,25 @@ impl ToolbarState {
             bx += btn_size + nav_gap;
         }
 
-        // Right actions island: compact single Menu button (34x34 + 6px horizontal padding).
-        let act_pad_x = scale(6, dpi);
-        let act_w = act_pad_x * 2 + btn_size;
+        // Right actions island: [Puzzle] [pinned...] [☰] (34x34 each, 6px gap, 8px horizontal padding).
+        let act_pad_x = scale(8, dpi);
+        let act_gap = scale(6, dpi);
+        let total_act_buttons = 2 + self.pinned_slots.len() as i32;
+        let act_w =
+            act_pad_x * 2 + btn_size * total_act_buttons + act_gap * (total_act_buttons - 1);
         let min_pill_w = scale(200, dpi);
         let act_x = (client_width - pad_x - act_w).max(nav_x + nav_w + island_gap * 2 + min_pill_w);
         self.actions_island_rect = [act_x as f32, pad_top as f32, act_w as f32, island_h as f32];
-        let menu_x = act_x + act_pad_x;
-        self.buttons[5].rect = [
-            menu_x as f32,
-            btn_y as f32,
-            btn_size as f32,
-            btn_size as f32,
-        ];
+        let mut ax = act_x + act_pad_x;
+        self.buttons[IDX_EXTENSIONS].rect =
+            [ax as f32, btn_y as f32, btn_size as f32, btn_size as f32];
+        ax += btn_size + act_gap;
+        for slot in &mut self.pinned_slots {
+            slot.rect = [ax as f32, btn_y as f32, btn_size as f32, btn_size as f32];
+            ax += btn_size + act_gap;
+        }
+        self.buttons[IDX_MENU].rect = [ax as f32, btn_y as f32, btn_size as f32, btn_size as f32];
+        self.sync_tooltip_rect();
 
         // Center address island: clear >=10px separation from both neighbor islands.
         let pill_x = nav_x + nav_w + island_gap;
@@ -251,12 +373,120 @@ impl ToolbarState {
         toolbar_height
     }
 
-    fn hit_test_button(&self, x: f32, y: f32) -> Option<usize> {
+    fn sync_tooltip_rect(&self) {
+        if self.tooltip.0.is_null() {
+            return;
+        }
+        let update_one = |uid: usize, rect: [f32; 4]| {
+            let ti = TTTOOLINFOW {
+                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                hwnd: self.toolbar_hwnd,
+                uId: uid,
+                rect: RECT {
+                    left: rect[0].round() as i32,
+                    top: rect[1].round() as i32,
+                    right: (rect[0] + rect[2]).round() as i32,
+                    bottom: (rect[1] + rect[3]).round() as i32,
+                },
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    self.tooltip,
+                    TTM_NEWTOOLRECTW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&ti as *const TTTOOLINFOW as isize)),
+                );
+            }
+        };
+        update_one(1, self.buttons[IDX_EXTENSIONS].rect);
+        for (idx, slot) in self.pinned_slots.iter().enumerate() {
+            update_one(PINNED_TOOLTIP_UID_BASE + idx, slot.rect);
+        }
+    }
+
+    fn rebuild_pinned_tooltips(&mut self) {
+        if self.tooltip.0.is_null() {
+            return;
+        }
+        for idx in 0..MAX_PINNED_SLOTS {
+            let ti = TTTOOLINFOW {
+                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                hwnd: self.toolbar_hwnd,
+                uId: PINNED_TOOLTIP_UID_BASE + idx,
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    self.tooltip,
+                    TTM_DELTOOLW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&ti as *const TTTOOLINFOW as isize)),
+                );
+            }
+        }
+        self.pinned_tooltip_texts.clear();
+
+        let hinst = unsafe { GetModuleHandleW(None) }
+            .map(|m| m.into())
+            .unwrap_or_default();
+        for (idx, slot) in self.pinned_slots.iter().enumerate() {
+            let wide = to_wide(&slot.tooltip);
+            let ti = TTTOOLINFOW {
+                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_SUBCLASS | TTF_TRANSPARENT,
+                hwnd: self.toolbar_hwnd,
+                uId: PINNED_TOOLTIP_UID_BASE + idx,
+                hinst,
+                rect: RECT {
+                    left: slot.rect[0].round() as i32,
+                    top: slot.rect[1].round() as i32,
+                    right: (slot.rect[0] + slot.rect[2]).round() as i32,
+                    bottom: (slot.rect[1] + slot.rect[3]).round() as i32,
+                },
+                lpszText: PWSTR(wide.as_ptr() as *mut u16),
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    self.tooltip,
+                    TTM_ADDTOOLW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&ti as *const TTTOOLINFOW as isize)),
+                );
+            }
+            self.pinned_tooltip_texts.push(wide);
+        }
+    }
+
+    fn hit_test_button(&self, x: f32, y: f32) -> Option<ToolbarHit> {
         for (i, btn) in self.buttons.iter().enumerate() {
             if !btn.enabled {
                 continue;
             }
             let [bx, by, bw, bh] = btn.rect;
+            if x >= bx && x <= bx + bw && y >= by && y <= by + bh {
+                return Some(ToolbarHit::Fixed(i));
+            }
+        }
+        for (i, slot) in self.pinned_slots.iter().enumerate() {
+            if !slot.enabled {
+                continue;
+            }
+            let [bx, by, bw, bh] = slot.rect;
+            if x >= bx && x <= bx + bw && y >= by && y <= by + bh {
+                return Some(ToolbarHit::Pinned(i));
+            }
+        }
+        None
+    }
+
+    fn hit_test_pinned_any(&self, x: f32, y: f32) -> Option<usize> {
+        for (i, slot) in self.pinned_slots.iter().enumerate() {
+            if slot.is_overflow {
+                continue;
+            }
+            let [bx, by, bw, bh] = slot.rect;
             if x >= bx && x <= bx + bw && y >= by && y <= by + bh {
                 return Some(i);
             }
@@ -272,7 +502,7 @@ impl ToolbarState {
     fn step_animation(&mut self) -> bool {
         let mut animating = false;
         for i in 0..BUTTON_COUNT {
-            let target = if self.hovered == Some(i) && self.buttons[i].enabled {
+            let target = if self.hovered == Some(ToolbarHit::Fixed(i)) && self.buttons[i].enabled {
                 1.0
             } else {
                 0.0
@@ -285,6 +515,24 @@ impl ToolbarState {
                 animating = true;
             } else {
                 self.hover_alpha[i] = (current - HOVER_STEP).max(0.0);
+                animating = true;
+            }
+        }
+        for i in 0..MAX_PINNED_SLOTS {
+            let enabled = self.pinned_slots.get(i).is_some_and(|s| s.enabled);
+            let target = if self.hovered == Some(ToolbarHit::Pinned(i)) && enabled {
+                1.0
+            } else {
+                0.0
+            };
+            let current = self.pinned_hover_alpha[i];
+            if (current - target).abs() <= HOVER_STEP {
+                self.pinned_hover_alpha[i] = target;
+            } else if current < target {
+                self.pinned_hover_alpha[i] = (current + HOVER_STEP).min(1.0);
+                animating = true;
+            } else {
+                self.pinned_hover_alpha[i] = (current - HOVER_STEP).max(0.0);
                 animating = true;
             }
         }
@@ -349,12 +597,12 @@ impl ToolbarState {
             draw_island_depth(&canvas, island, island_radius, palette);
         }
 
-        // Draw nav buttons (inside nav island) and accent buttons (inside actions island).
+        // Draw nav buttons (inside nav island) and fixed accent buttons (inside actions island).
         for (i, btn) in self.buttons.iter().enumerate() {
             let [bx, by, bw, bh] = btn.rect;
             let radius = bh * 0.5;
             let alpha = self.hover_alpha[i];
-            let is_pressed = self.pressed == Some(i) && btn.enabled;
+            let is_pressed = self.pressed == Some(ToolbarHit::Fixed(i)) && btn.enabled;
 
             if btn.is_accent {
                 canvas.rounded_rect_fill(btn.rect, radius, &palette.accent_gradient);
@@ -365,11 +613,15 @@ impl ToolbarState {
                     canvas.rounded_rect_stroke(
                         [bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0],
                         radius - 1.0,
-                        scale_alpha(0xCCFF_FFFF, alpha),
+                        scale_alpha(palette.hover_glow, alpha),
                         1.25 * dpi_scale,
                     );
                 }
-                let gsize = 16.0 * dpi_scale;
+                let gsize = if btn.glyph == Glyph::Puzzle {
+                    20.0 * dpi_scale
+                } else {
+                    16.0 * dpi_scale
+                };
                 canvas.draw_glyph(
                     btn.glyph,
                     bx + (bw - gsize) * 0.5,
@@ -409,6 +661,54 @@ impl ToolbarState {
                     gsize,
                     icon_color,
                 );
+            }
+        }
+
+        // Draw pinned extension buttons between [Puzzle] and [☰].
+        for (i, slot) in self.pinned_slots.iter().enumerate() {
+            let [bx, by, bw, bh] = slot.rect;
+            let radius = bh * 0.5;
+            let alpha = self.pinned_hover_alpha[i];
+            let is_pressed = self.pressed == Some(ToolbarHit::Pinned(i)) && slot.enabled;
+            let opacity = if slot.enabled { 1.0 } else { 0.40 };
+
+            let bg_stops = if slot.enabled {
+                palette.accent_gradient
+            } else {
+                [
+                    scale_alpha(palette.accent_gradient[0], opacity),
+                    scale_alpha(palette.accent_gradient[1], opacity),
+                    scale_alpha(palette.accent_gradient[2], opacity),
+                ]
+            };
+            canvas.rounded_rect_fill(slot.rect, radius, &bg_stops);
+
+            if is_pressed {
+                canvas.rounded_rect_fill(slot.rect, radius, &[palette.btn_pressed]);
+            } else if alpha > 0.01 {
+                canvas.rounded_rect_fill(slot.rect, radius, &[scale_alpha(0x36FF_FFFF, alpha)]);
+                canvas.rounded_rect_stroke(
+                    [bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0],
+                    radius - 1.0,
+                    scale_alpha(palette.hover_glow, alpha),
+                    1.25 * dpi_scale,
+                );
+            }
+
+            let fg_color = if slot.enabled {
+                palette.icon_on_accent
+            } else {
+                scale_alpha(palette.icon_on_accent, opacity)
+            };
+            let gsize = 20.0 * dpi_scale;
+            let gx = bx + (bw - gsize) * 0.5;
+            let gy = by + (bh - gsize) * 0.5;
+            if slot.is_overflow {
+                canvas.draw_text_styled("...", slot.rect, 15.0 * dpi_scale, fg_color, true, true);
+            } else if let Some(Some(bmp)) = self.icon_cache.get(&slot.id) {
+                canvas.draw_bitmap(bmp, [gx, gy, gsize, gsize], opacity);
+            } else {
+                canvas.draw_glyph(Glyph::Puzzle, gx, gy, gsize, fg_color);
             }
         }
 
@@ -534,10 +834,12 @@ impl Toolbar {
             );
         }
 
+        let tooltip = create_extensions_tooltip(hwnd, hinstance.into());
         let state = Rc::new(RefCell::new(ToolbarState::new(
             parent,
             hwnd,
             address_bar,
+            tooltip,
             effective,
         )));
         let state_ptr = Box::into_raw(Box::new(Rc::clone(&state)));
@@ -621,9 +923,34 @@ impl Toolbar {
         let _ = unsafe { InvalidateRect(Some(self.address_bar), None, true) };
     }
 
+    /// Updates pinned extension icons shown between `[Puzzle]` and `[☰]`.
+    pub fn set_pinned_extensions(&self, entries: &[ExtensionEntry]) {
+        self.state.borrow_mut().set_pinned_extensions(entries);
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+
     /// Returns the screen rectangle of the `☰` Menu button.
     pub fn menu_button_screen_rect(&self) -> RECT {
-        let [bx, by, bw, bh] = self.state.borrow().buttons[5].rect;
+        self.rect_to_screen(self.state.borrow().buttons[IDX_MENU].rect)
+    }
+
+    /// Returns the screen rectangle of the Puzzle Extensions button.
+    pub fn extensions_button_screen_rect(&self) -> RECT {
+        self.rect_to_screen(self.state.borrow().buttons[IDX_EXTENSIONS].rect)
+    }
+
+    /// Returns the screen rectangle of a pinned extension slot or overflow button.
+    pub fn pinned_button_screen_rect(&self, slot_idx: usize) -> Option<RECT> {
+        let rect = self
+            .state
+            .borrow()
+            .pinned_slots
+            .get(slot_idx)
+            .map(|s| s.rect)?;
+        Some(self.rect_to_screen(rect))
+    }
+
+    fn rect_to_screen(&self, [bx, by, bw, bh]: [f32; 4]) -> RECT {
         let mut tl = POINT {
             x: bx.round() as i32,
             y: by.round() as i32,
@@ -641,6 +968,50 @@ impl Toolbar {
             bottom: br.y,
         }
     }
+}
+
+fn create_extensions_tooltip(
+    parent: HWND,
+    hinstance: windows::Win32::Foundation::HINSTANCE,
+) -> HWND {
+    let Ok(tooltip) = (unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            TOOLTIPS_CLASSW,
+            w!(""),
+            WS_POPUP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(TTS_NOPREFIX),
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            None,
+            Some(hinstance),
+            None,
+        )
+    }) else {
+        return HWND::default();
+    };
+
+    let tip = w!("Extensions (Ctrl+Shift+E)");
+    let ti = TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_SUBCLASS | TTF_TRANSPARENT,
+        hwnd: parent,
+        uId: 1,
+        hinst: hinstance,
+        lpszText: PWSTR(tip.as_ptr() as *mut u16),
+        ..Default::default()
+    };
+    unsafe {
+        SendMessageW(
+            tooltip,
+            TTM_ADDTOOLW,
+            Some(WPARAM(0)),
+            Some(LPARAM(&ti as *const TTTOOLINFOW as isize)),
+        );
+    }
+    tooltip
 }
 
 fn scale(px: i32, dpi: u32) -> i32 {
@@ -806,15 +1177,59 @@ unsafe extern "system" fn toolbar_wnd_proc(
                 let clicked = {
                     let mut s = state.borrow_mut();
                     let was_pressed = s.pressed.take();
-                    match was_pressed {
-                        Some(idx) if s.hit_test_button(x, y) == Some(idx) => {
+                    match (was_pressed, s.hit_test_button(x, y)) {
+                        (Some(ToolbarHit::Fixed(idx)), Some(ToolbarHit::Fixed(hit)))
+                            if idx == hit =>
+                        {
                             Some((s.main_hwnd, s.buttons[idx].id))
+                        }
+                        (Some(ToolbarHit::Pinned(idx)), Some(ToolbarHit::Pinned(hit)))
+                            if idx == hit =>
+                        {
+                            Some((s.main_hwnd, s.pinned_slots[idx].cmd_id))
                         }
                         _ => None,
                     }
                 };
                 let _ = unsafe { ReleaseCapture() };
                 let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                if let Some((main_hwnd, cmd_id)) = clicked {
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(main_hwnd),
+                            WM_COMMAND,
+                            WPARAM(usize::from(cmd_id)),
+                            LPARAM(0),
+                        )
+                    };
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONDOWN => {
+            if let Some(state) = get_state(hwnd) {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let mut s = state.borrow_mut();
+                s.r_pressed = s.hit_test_pinned_any(x, y);
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            if let Some(state) = get_state(hwnd) {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let clicked = {
+                    let mut s = state.borrow_mut();
+                    let was = s.r_pressed.take();
+                    match (was, s.hit_test_pinned_any(x, y)) {
+                        (Some(idx), Some(hit)) if idx == hit => s
+                            .pinned_slots
+                            .get(idx)
+                            .and_then(|slot| slot.ctx_cmd_id.map(|cmd| (s.main_hwnd, cmd))),
+                        _ => None,
+                    }
+                };
                 if let Some((main_hwnd, cmd_id)) = clicked {
                     let _ = unsafe {
                         PostMessageW(
@@ -899,6 +1314,7 @@ mod tests {
             HWND::default(),
             HWND::default(),
             HWND::default(),
+            HWND::default(),
             EffectiveTheme::Dark,
         );
         let h = state.update_layout(1200, 96);
@@ -920,5 +1336,44 @@ mod tests {
         let top_pad = state.nav_island_rect[1];
         let bottom_pad = h as f32 - (state.nav_island_rect[1] + state.nav_island_rect[3]);
         assert_eq!(top_pad, bottom_pad);
+    }
+
+    #[test]
+    fn pinned_extensions_cap_at_six_with_overflow_and_preserve_order() {
+        let mut state = ToolbarState::new(
+            HWND::default(),
+            HWND::default(),
+            HWND::default(),
+            HWND::default(),
+            EffectiveTheme::Dark,
+        );
+        let entries: Vec<ExtensionEntry> = (0..8)
+            .map(|i| ExtensionEntry {
+                id: format!("ext-{i}"),
+                name: format!("Ext {i}"),
+                version: "1.0.0".to_string(),
+                enabled: i != 1,
+                pinned: i < 7,
+                has_popup: true,
+                has_options: false,
+                popup_path: Some("popup.html".to_string()),
+                options_path: None,
+                path: format!("Extensions/ext-{i}/"),
+            })
+            .collect();
+
+        state.set_pinned_extensions(&entries);
+        assert_eq!(state.pinned_slots.len(), MAX_PINNED_SLOTS);
+        assert!(!state.pinned_slots[0].is_overflow);
+        assert!(!state.pinned_slots[1].enabled);
+        assert_eq!(state.pinned_slots[1].tooltip, "Disabled");
+        assert!(state.pinned_slots[5].is_overflow);
+
+        state.update_layout(1200, 96);
+        let ext_right =
+            state.buttons[IDX_EXTENSIONS].rect[0] + state.buttons[IDX_EXTENSIONS].rect[2];
+        assert!(state.pinned_slots[0].rect[0] > ext_right);
+        let last_pinned_right = state.pinned_slots[5].rect[0] + state.pinned_slots[5].rect[2];
+        assert!(state.buttons[IDX_MENU].rect[0] > last_pinned_right);
     }
 }

@@ -28,7 +28,8 @@ use crate::ui::draw::{Glyph, GraphicsCanvas};
 use crate::ui::theme::EffectiveTheme;
 use crate::ui::theme_palette::{palette_for, scale_alpha};
 use crate::ui::{
-    ID_MENU_ABOUT, ID_MENU_EXIT, ID_MENU_NEW_PRIVATE, ID_MENU_NEW_TAB, ID_MENU_SETTINGS,
+    ID_MENU_ABOUT, ID_MENU_EXIT, ID_MENU_EXTENSIONS, ID_MENU_NEW_PRIVATE, ID_MENU_NEW_TAB,
+    ID_MENU_SETTINGS,
 };
 
 const TIMER_HOVER_ANIM: usize = 1;
@@ -77,6 +78,14 @@ fn main_menu_rows() -> Vec<PopupRow> {
             glyph: Some(Glyph::Gear),
             label: "Settings...".to_string(),
             shortcut: "",
+            divider_after: false,
+            selected_mark: false,
+        },
+        PopupRow {
+            id: ID_MENU_EXTENSIONS,
+            glyph: Some(Glyph::Puzzle),
+            label: "Extensions".to_string(),
+            shortcut: "Ctrl+Shift+E",
             divider_after: false,
             selected_mark: false,
         },
@@ -374,8 +383,10 @@ impl PopupState {
 
             let shortcut_w = if item.shortcut.is_empty() {
                 0.0
+            } else if item.shortcut.len() > 6 {
+                86.0 * dpi_scale
             } else {
-                48.0 * dpi_scale
+                50.0 * dpi_scale
             };
             let dot_w = if item.selected_mark {
                 14.0 * dpi_scale
@@ -436,7 +447,7 @@ impl PopupMenu {
         on_select: F,
     ) {
         let rows = main_menu_rows();
-        let card_w = scale(236, dpi);
+        let card_w = scale(256, dpi);
         let item_h = scale(40, dpi);
         if let Some(id) = Self::show_rows(parent, anchor_rect, card_w, item_h, effective, dpi, rows)
         {
