@@ -1,6 +1,6 @@
 # Myna
 
-Myna is a lightweight, fast, native Windows 10/11 web browser written in Rust. It pairs a custom GDI+ "Candy / Sleek" chrome (`v0.9.5` hardened Chrome/WebView2 UI with refined top bar, centered 60%-capped pill address bar with inner shadow & focus glow, rounded `18×18` vector buttons, and light/dark palettes) via the `windows` crate with the OS-provided Microsoft Edge WebView2 runtime via `webview2-com`, producing a single standalone executable with no bundled Chromium, Node.js, or external image/DLL assets.
+Myna is a lightweight, fast, native Windows 10/11 web browser written in Rust. It pairs a custom GDI+ "Candy / Sleek" chrome (`v0.9.7` borderless `32px` pill tab strip with `32×32` accent `+` button, full-stretch pill address bar with focus glow, compact toolbar memory pill, rounded `18×18` vector buttons, and light/dark palettes) via the `windows` crate with the OS-provided Microsoft Edge WebView2 runtime via `webview2-com`, producing a single standalone executable with no bundled Chromium, Node.js, or external image/DLL assets.
 
 ## Requirements
 
@@ -31,6 +31,7 @@ cargo run
 ## Data & Configuration Paths
 
 - **Data & Configuration Paths:** `%APPDATA%\MyBrowser\config.json`, `bookmarks.json`, `history.db`, `downloads.json`, `extensions.json`, and `%LOCALAPPDATA%\MyBrowser\WebView2\`
+- **Smart Omnibox (`v0.9.7`):** Address bar autocomplete ranks `What you typed`, open tabs, bookmarks, recent history (with inline `×` removal), and debounced 60s-cached DuckDuckGo search suggestions alongside persistent `History` / `Favorites` / `Tabs` footer filter chips (`Tab`/`Shift+Tab`).
 - **Downloads, Bookmarks & History (`v0.9.0`–`v0.9.2`):** Configurable download location (`%USERPROFILE%\Downloads` by default), optional Save As prompt (`ask_where_to_save`), downloads bar toggles & Settings list, bookmarks via address-bar Star (`Ctrl+D`) / `Bookmarks` popup & manager (`Ctrl+B`), and local SQLite browsing history (`myna://history`, `Ctrl+H`) with recording toggle and auto-delete policy in `myna://settings`.
 - **Extensions manifest (`v0.9.3` deduplicated on load/install):** `%APPDATA%\MyBrowser\extensions.json`
 - **Unpacked extensions:** `%LOCALAPPDATA%\MyBrowser\WebView2\Extensions\`

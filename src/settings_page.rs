@@ -16,6 +16,14 @@ pub struct SettingsSavePayload {
     pub search_engine: String,
     pub custom_search_url: String,
     pub homepage: String,
+    #[serde(default = "crate::config::default_search_suggestions_enabled")]
+    pub search_suggestions_enabled: bool,
+    #[serde(default = "crate::config::default_omnibox_filter_enabled")]
+    pub omnibox_history: bool,
+    #[serde(default = "crate::config::default_omnibox_filter_enabled")]
+    pub omnibox_bookmarks: bool,
+    #[serde(default = "crate::config::default_omnibox_filter_enabled")]
+    pub omnibox_tabs: bool,
     pub check_updates: bool,
     #[serde(default = "crate::config::default_show_memory_indicator")]
     pub show_memory_indicator: bool,
@@ -49,6 +57,10 @@ impl Default for SettingsSavePayload {
             search_engine: "duckduckgo".to_string(),
             custom_search_url: String::new(),
             homepage: "https://duckduckgo.com".to_string(),
+            search_suggestions_enabled: true,
+            omnibox_history: true,
+            omnibox_bookmarks: true,
+            omnibox_tabs: true,
             check_updates: true,
             show_memory_indicator: true,
             memory_saver_enabled: true,
@@ -99,6 +111,10 @@ pub fn apply_settings_json(config: &mut Config, json_str: &str) -> Result<bool, 
     if !homepage.is_empty() {
         config.homepage = homepage.to_string();
     }
+    config.search_suggestions_enabled = payload.search_suggestions_enabled;
+    config.omnibox_filters.history = payload.omnibox_history;
+    config.omnibox_filters.bookmarks = payload.omnibox_bookmarks;
+    config.omnibox_filters.tabs = payload.omnibox_tabs;
     config.check_updates = payload.check_updates;
     config.show_memory_indicator = payload.show_memory_indicator;
     config.memory_saver.enabled = payload.memory_saver_enabled;
@@ -130,6 +146,10 @@ struct InitialSettingsState<'a> {
     search_engine: &'static str,
     custom_search_url: &'a str,
     homepage: &'a str,
+    search_suggestions_enabled: bool,
+    omnibox_history: bool,
+    omnibox_bookmarks: bool,
+    omnibox_tabs: bool,
     check_updates: bool,
     show_memory_indicator: bool,
     memory_saver_enabled: bool,
@@ -180,6 +200,10 @@ pub fn render_settings_page(
         search_engine: engine_kind,
         custom_search_url: custom_url,
         homepage: &config.homepage,
+        search_suggestions_enabled: config.search_suggestions_enabled,
+        omnibox_history: config.omnibox_filters.history,
+        omnibox_bookmarks: config.omnibox_filters.bookmarks,
+        omnibox_tabs: config.omnibox_filters.tabs,
         check_updates: config.check_updates,
         show_memory_indicator: config.show_memory_indicator,
         memory_saver_enabled: config.memory_saver.enabled,
@@ -659,6 +683,26 @@ pub fn render_settings_page(
               <input id="homepage-url" class="input" type="text" placeholder="https://duckduckgo.com" spellcheck="false" />
             </div>
           </div>
+          <div class="card">
+            <h2>Address bar suggestions</h2>
+            <label class="check-row">
+              <input type="checkbox" id="omnibox-search-box" />
+              <span>Show search suggestions</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="omnibox-history-box" />
+              <span>Show history suggestions</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="omnibox-bookmarks-box" />
+              <span>Show bookmark suggestions</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="omnibox-tabs-box" />
+              <span>Show tab suggestions</span>
+            </label>
+            <p class="desc">Search suggestions provider: DuckDuckGo</p>
+          </div>
         </section>
 
         <section class="section" id="sec-downloads">
@@ -719,7 +763,7 @@ pub fn render_settings_page(
               </select>
             </div>
             <div class="update-bar">
-              <button type="button" id="clear-history-ask-btn" class="btn-subtle">Clear history</button>
+              <button type="button" id="clear-history-ask-btn" class="btn-subtle">Clear all history</button>
               <span id="history-clear-status" class="status-pill"></span>
             </div>
             <div class="confirm-box hidden" id="clear-history-confirm-box">
@@ -906,6 +950,10 @@ pub fn render_settings_page(
     customField.classList.toggle('hidden', state.search_engine !== 'custom');
     document.getElementById('custom-search-url').value = state.custom_search_url || '';
     document.getElementById('homepage-url').value = state.homepage || '';
+    document.getElementById('omnibox-search-box').checked = state.search_suggestions_enabled !== false;
+    document.getElementById('omnibox-history-box').checked = state.omnibox_history !== false;
+    document.getElementById('omnibox-bookmarks-box').checked = state.omnibox_bookmarks !== false;
+    document.getElementById('omnibox-tabs-box').checked = state.omnibox_tabs !== false;
     document.getElementById('download-dir-input').value = state.download_dir || '';
     const dlResolvedEl = document.getElementById('download-dir-resolved');
     dlResolvedEl.textContent = state.download_dir_resolved
@@ -1000,6 +1048,10 @@ pub fn render_settings_page(
       search_engine: state.search_engine,
       custom_search_url: document.getElementById('custom-search-url').value,
       homepage: document.getElementById('homepage-url').value,
+      search_suggestions_enabled: !!document.getElementById('omnibox-search-box').checked,
+      omnibox_history: !!document.getElementById('omnibox-history-box').checked,
+      omnibox_bookmarks: !!document.getElementById('omnibox-bookmarks-box').checked,
+      omnibox_tabs: !!document.getElementById('omnibox-tabs-box').checked,
       check_updates: !!document.getElementById('check-updates-box').checked,
       show_memory_indicator: !!document.getElementById('show-memory-indicator-box').checked,
       memory_saver_enabled: !!document.getElementById('memory-saver-box').checked,
@@ -1052,6 +1104,10 @@ pub fn render_settings_page(
   const homepageInput = document.getElementById('homepage-url');
   homepageInput.addEventListener('input', scheduleInputSave);
   homepageInput.addEventListener('change', saveNow);
+
+  ['omnibox-search-box', 'omnibox-history-box', 'omnibox-bookmarks-box', 'omnibox-tabs-box'].forEach(id => {{
+    document.getElementById(id).addEventListener('change', saveNow);
+  }});
 
   const downloadDirInput = document.getElementById('download-dir-input');
   downloadDirInput.addEventListener('input', scheduleInputSave);
@@ -1384,8 +1440,11 @@ mod tests {
         assert!(html.contains("Updates"));
         assert!(html.contains("About"));
         assert!(html.contains("Ask where to save each file"));
+        assert!(html.contains("Address bar suggestions"));
+        assert!(html.contains("Search suggestions provider: DuckDuckGo"));
         assert!(html.contains("Record browsing history"));
         assert!(html.contains("Auto-delete history older than"));
+        assert!(html.contains("Clear all history"));
         assert!(html.contains("Check Now"));
         assert!(html.contains("settings:check_update"));
         assert!(html.contains("settings:discard_now"));

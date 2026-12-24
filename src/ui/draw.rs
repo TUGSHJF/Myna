@@ -14,14 +14,17 @@ use windows::Win32::Graphics::GdiPlus::{
     GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDeleteStringFormat, GdipDisposeImage,
     GdipDisposeImageAttributes, GdipDrawEllipse, GdipDrawImageRect, GdipDrawImageRectRect,
     GdipDrawLine, GdipDrawPath, GdipDrawString, GdipFillPath, GdipGetImageGraphicsContext,
-    GdipGetImageHeight, GdipGetImageWidth, GdipSetImageAttributesColorMatrix,
+    GdipGetImageHeight, GdipGetImageWidth, GdipMeasureString, GdipSetImageAttributesColorMatrix,
     GdipSetLinePresetBlend, GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetSmoothingMode,
-    GdipSetStringFormatAlign, GdipSetStringFormatLineAlign, GdipSetTextRenderingHint,
-    GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily,
-    GpGraphics, GpImage, GpImageAttributes, GpLineGradient, GpPath, GpPen, GpSolidFill,
-    GpStringFormat, LineCapRound, LineJoinRound, Ok as GdipOk, PixelFormatAlpha, PixelFormatGDI,
-    PixelFormatPAlpha, PointF, RectF, SmoothingModeAntiAlias, StringAlignmentCenter,
-    StringAlignmentNear, TextRenderingHintAntiAliasGridFit, UnitPixel, WrapModeTileFlipXY,
+    GdipSetStringFormatAlign, GdipSetStringFormatFlags, GdipSetStringFormatLineAlign,
+    GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup,
+    GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage,
+    GpImageAttributes, GpLineGradient, GpPath, GpPen, GpSolidFill, GpStringFormat, LineCapRound,
+    LineJoinRound, Ok as GdipOk, PixelFormatAlpha, PixelFormatGDI, PixelFormatPAlpha, PointF,
+    RectF, SmoothingModeAntiAlias, StringAlignmentCenter, StringAlignmentNear,
+    StringFormatFlagsMeasureTrailingSpaces, StringFormatFlagsNoWrap,
+    StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit, UnitPixel,
+    WrapModeTileFlipXY,
 };
 
 use crate::util::to_wide;
@@ -55,6 +58,9 @@ pub enum Glyph {
     Search,
     Activity,
     Moon,
+    Clock,
+    Tab,
+    Star,
 }
 
 /// Process-lifetime guard for GDI+ startup and shutdown.
@@ -349,6 +355,205 @@ impl GraphicsCanvas {
             {
                 GdipSetStringFormatAlign(fmt, align);
                 GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
+                let wide = to_wide(text);
+                let layout = RectF {
+                    X: x,
+                    Y: y,
+                    Width: w,
+                    Height: h,
+                };
+                GdipDrawString(
+                    self.gfx,
+                    PCWSTR(wide.as_ptr()),
+                    -1,
+                    font,
+                    &layout,
+                    fmt,
+                    brush as *const GpBrush,
+                );
+            }
+            if !brush.is_null() {
+                GdipDeleteBrush(brush as *mut GpBrush);
+            }
+            if !fmt.is_null() {
+                GdipDeleteStringFormat(fmt);
+            }
+            if !font.is_null() {
+                GdipDeleteFont(font);
+            }
+            GdipDeleteFontFamily(family);
+        }
+    }
+
+    /// Draws single-line ellipsized text with case-insensitive `highlight` segments rendered bold.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_highlighted(
+        &self,
+        text: &str,
+        [x, y, w, h]: [f32; 4],
+        font_px: f32,
+        normal_color: u32,
+        highlight_color: u32,
+        base_bold: bool,
+        highlight_query: &str,
+    ) {
+        if text.is_empty() || w <= 0.0 || h <= 0.0 || (normal_color >> 24) == 0 {
+            return;
+        }
+        let spans = split_highlight_spans(text, highlight_query);
+        if spans.len() == 1 && !spans[0].1 {
+            self.draw_text_ellipsized(text, [x, y, w, h], font_px, normal_color, base_bold);
+            return;
+        }
+
+        let mut family: *mut GpFontFamily = ptr::null_mut();
+        if (unsafe {
+            GdipCreateFontFamilyFromName(w!("Segoe UI Variable Text"), ptr::null_mut(), &mut family)
+        } != GdipOk
+            || family.is_null())
+            && (unsafe {
+                GdipCreateFontFamilyFromName(w!("Segoe UI"), ptr::null_mut(), &mut family)
+            } != GdipOk
+                || family.is_null())
+        {
+            return;
+        }
+
+        let mut font_reg: *mut GpFont = ptr::null_mut();
+        let mut font_bold: *mut GpFont = ptr::null_mut();
+        let mut fmt: *mut GpStringFormat = ptr::null_mut();
+        let mut brush_norm: *mut GpSolidFill = ptr::null_mut();
+        let mut brush_hi: *mut GpSolidFill = ptr::null_mut();
+
+        unsafe {
+            let reg_style = if base_bold {
+                FontStyleBold.0
+            } else {
+                FontStyleRegular.0
+            };
+            if GdipCreateFont(family, font_px, reg_style, UnitPixel, &mut font_reg) == GdipOk
+                && !font_reg.is_null()
+                && GdipCreateFont(family, font_px, FontStyleBold.0, UnitPixel, &mut font_bold)
+                    == GdipOk
+                && !font_bold.is_null()
+                && GdipCreateStringFormat(0, 0, &mut fmt) == GdipOk
+                && !fmt.is_null()
+                && GdipCreateSolidFill(normal_color, &mut brush_norm) == GdipOk
+                && !brush_norm.is_null()
+                && GdipCreateSolidFill(highlight_color, &mut brush_hi) == GdipOk
+                && !brush_hi.is_null()
+            {
+                GdipSetStringFormatAlign(fmt, StringAlignmentNear);
+                GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
+                GdipSetStringFormatFlags(
+                    fmt,
+                    StringFormatFlagsNoWrap.0 | StringFormatFlagsMeasureTrailingSpaces.0,
+                );
+                GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
+
+                let mut cur_x = x;
+                let max_x = x + w;
+                for (seg, is_match) in spans {
+                    let rem = max_x - cur_x;
+                    if rem <= 2.0 {
+                        break;
+                    }
+                    let font = if is_match { font_bold } else { font_reg };
+                    let brush = if is_match { brush_hi } else { brush_norm };
+                    let wide = to_wide(seg);
+                    let layout = RectF {
+                        X: cur_x,
+                        Y: y,
+                        Width: rem,
+                        Height: h,
+                    };
+                    let mut bounds = RectF::default();
+                    let _ = GdipMeasureString(
+                        self.gfx,
+                        PCWSTR(wide.as_ptr()),
+                        -1,
+                        font,
+                        &layout,
+                        fmt,
+                        &mut bounds,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    );
+                    GdipDrawString(
+                        self.gfx,
+                        PCWSTR(wide.as_ptr()),
+                        -1,
+                        font,
+                        &layout,
+                        fmt,
+                        brush as *const GpBrush,
+                    );
+                    cur_x += bounds.Width;
+                }
+            }
+            if !brush_hi.is_null() {
+                GdipDeleteBrush(brush_hi as *mut GpBrush);
+            }
+            if !brush_norm.is_null() {
+                GdipDeleteBrush(brush_norm as *mut GpBrush);
+            }
+            if !fmt.is_null() {
+                GdipDeleteStringFormat(fmt);
+            }
+            if !font_bold.is_null() {
+                GdipDeleteFont(font_bold);
+            }
+            if !font_reg.is_null() {
+                GdipDeleteFont(font_reg);
+            }
+            GdipDeleteFontFamily(family);
+        }
+    }
+
+    pub fn draw_text_ellipsized(
+        &self,
+        text: &str,
+        [x, y, w, h]: [f32; 4],
+        font_px: f32,
+        color: u32,
+        bold: bool,
+    ) {
+        if text.is_empty() || w <= 0.0 || h <= 0.0 || (color >> 24) == 0 {
+            return;
+        }
+        let mut family: *mut GpFontFamily = ptr::null_mut();
+        if (unsafe {
+            GdipCreateFontFamilyFromName(w!("Segoe UI Variable Text"), ptr::null_mut(), &mut family)
+        } != GdipOk
+            || family.is_null())
+            && (unsafe {
+                GdipCreateFontFamilyFromName(w!("Segoe UI"), ptr::null_mut(), &mut family)
+            } != GdipOk
+                || family.is_null())
+        {
+            return;
+        }
+
+        let style = if bold {
+            FontStyleBold.0
+        } else {
+            FontStyleRegular.0
+        };
+        let mut font: *mut GpFont = ptr::null_mut();
+        let mut fmt: *mut GpStringFormat = ptr::null_mut();
+        let mut brush: *mut GpSolidFill = ptr::null_mut();
+        unsafe {
+            if GdipCreateFont(family, font_px, style, UnitPixel, &mut font) == GdipOk
+                && !font.is_null()
+                && GdipCreateStringFormat(0, 0, &mut fmt) == GdipOk
+                && !fmt.is_null()
+                && GdipCreateSolidFill(color, &mut brush) == GdipOk
+                && !brush.is_null()
+            {
+                GdipSetStringFormatAlign(fmt, StringAlignmentNear);
+                GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
+                GdipSetStringFormatFlags(fmt, StringFormatFlagsNoWrap.0);
+                GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
                 let wide = to_wide(text);
                 let layout = RectF {
                     X: x,
@@ -821,9 +1026,86 @@ fn draw_glyph_gfx(gfx: *mut GpGraphics, glyph: Glyph, x: f32, y: f32, size: f32,
                 }
                 GdipDrawLine(gfx, pen, cx, y + s * 0.62, cx, y + s * 0.88);
             }
+            Glyph::Clock => {
+                let pad = s * 0.16;
+                GdipDrawEllipse(gfx, pen, x + pad, y + pad, s - pad * 2.0, s - pad * 2.0);
+                GdipDrawLine(gfx, pen, cx, y + s * 0.28, cx, cy);
+                GdipDrawLine(gfx, pen, cx, cy, x + s * 0.68, cy + s * 0.10);
+            }
+            Glyph::Tab => {
+                rounded_rect_stroke_gfx(
+                    gfx,
+                    [x + s * 0.15, y + s * 0.22, s * 0.70, s * 0.56],
+                    s * 0.10,
+                    color,
+                    stroke,
+                );
+                GdipDrawLine(
+                    gfx,
+                    pen,
+                    x + s * 0.16,
+                    y + s * 0.40,
+                    x + s * 0.84,
+                    y + s * 0.40,
+                );
+                GdipDrawLine(
+                    gfx,
+                    pen,
+                    x + s * 0.46,
+                    y + s * 0.22,
+                    x + s * 0.46,
+                    y + s * 0.40,
+                );
+            }
+            Glyph::Star => {
+                let mut path: *mut GpPath = ptr::null_mut();
+                if GdipCreatePath(FillModeAlternate, &mut path) == GdipOk && !path.is_null() {
+                    let r_out = s * 0.36;
+                    let r_in = s * 0.16;
+                    let mut pts = [(0.0f32, 0.0f32); 10];
+                    for (k, pt) in pts.iter_mut().enumerate() {
+                        let angle = -core::f32::consts::FRAC_PI_2
+                            + (k as f32) * (core::f32::consts::PI / 5.0);
+                        let r = if k % 2 == 0 { r_out } else { r_in };
+                        let (sin_a, cos_a) = angle.sin_cos();
+                        *pt = (cx + cos_a * r, cy + sin_a * r);
+                    }
+                    for k in 0..10 {
+                        let (x1, y1) = pts[k];
+                        let (x2, y2) = pts[(k + 1) % 10];
+                        GdipAddPathLine(path, x1, y1, x2, y2);
+                    }
+                    GdipClosePathFigure(path);
+                    GdipDrawPath(gfx, pen, path);
+                    GdipDeletePath(path);
+                }
+            }
         }
         GdipDeletePen(pen);
     }
+}
+
+fn split_highlight_spans<'a>(text: &'a str, query: &str) -> Vec<(&'a str, bool)> {
+    let q = query.trim();
+    if q.is_empty() {
+        return vec![(text, false)];
+    }
+    if text.is_ascii() && q.is_ascii() {
+        let lower_t = text.to_ascii_lowercase();
+        let lower_q = q.to_ascii_lowercase();
+        if let Some(idx) = lower_t.find(&lower_q) {
+            let mut out = Vec::with_capacity(3);
+            if idx > 0 {
+                out.push((&text[..idx], false));
+            }
+            out.push((&text[idx..idx + lower_q.len()], true));
+            if idx + lower_q.len() < text.len() {
+                out.push((&text[idx + lower_q.len()..], false));
+            }
+            return out;
+        }
+    }
+    vec![(text, false)]
 }
 
 fn pin_head_path(x: f32, y: f32, s: f32) -> Option<*mut GpPath> {

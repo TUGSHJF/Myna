@@ -9,8 +9,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     DeleteDC, DeleteObject, DrawTextW, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
     SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HDC, HFONT,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DEFAULT_PITCH, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
+    HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -34,8 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::ui::draw::{Glyph, GraphicsCanvas};
 use crate::ui::theme::EffectiveTheme;
-use crate::ui::theme_palette::{argb_to_colorref, lerp_argb, palette_for, scale_alpha};
-use crate::ui::toolbar::ID_BTN_MEMORY;
+use crate::ui::theme_palette::{argb_to_colorref, palette_for, scale_alpha};
 use crate::ui::ID_MENU_NEW_PRIVATE;
 use crate::util::to_wide;
 
@@ -61,7 +61,6 @@ enum HitTarget {
     Tab(u64),
     Close(u64),
     Plus,
-    Memory,
     Shield,
     Minimize,
     Maximize,
@@ -80,7 +79,6 @@ struct TabSlot {
 struct TabStripLayout {
     tabs: Vec<TabSlot>,
     plus_rect: [f32; 4],
-    memory_rect: [f32; 4],
     shield_rect: [f32; 4],
     minimize_rect: [f32; 4],
     maximize_rect: [f32; 4],
@@ -95,13 +93,10 @@ struct TabBarState {
     dpi: u32,
     width: i32,
     height: i32,
-    font: HFONT,
+    font_regular: HFONT,
+    font_semibold: HFONT,
     items: Vec<TabBarItem>,
     layout: TabStripLayout,
-    show_memory_indicator: bool,
-    memory_limit_enabled: bool,
-    memory_over_limit: bool,
-    memory_label: String,
     discarded_tooltip_uids: Vec<usize>,
     hovered: Option<HitTarget>,
     pressed: Option<HitTarget>,
@@ -110,7 +105,8 @@ struct TabBarState {
 
 impl TabBarState {
     fn new(parent: HWND, hwnd: HWND, tooltip: HWND, effective: EffectiveTheme, dpi: u32) -> Self {
-        let font = create_tab_font(dpi);
+        let font_regular = create_tab_font(dpi, FW_NORMAL.0 as i32);
+        let font_semibold = create_tab_font(dpi, FW_SEMIBOLD.0 as i32);
         let height = scale(TAB_BAR_HEIGHT, dpi);
         Self {
             parent,
@@ -120,13 +116,10 @@ impl TabBarState {
             dpi,
             width: 0,
             height,
-            font,
+            font_regular,
+            font_semibold,
             items: Vec::new(),
-            layout: compute_tab_layout(&[], 0, dpi, true, false, false),
-            show_memory_indicator: true,
-            memory_limit_enabled: false,
-            memory_over_limit: false,
-            memory_label: "Myna · -- MB".to_string(),
+            layout: compute_tab_layout(&[], 0, dpi),
             discarded_tooltip_uids: Vec::new(),
             hovered: None,
             pressed: None,
@@ -136,16 +129,8 @@ impl TabBarState {
 
     fn recompute_layout(&mut self) {
         self.height = scale(TAB_BAR_HEIGHT, self.dpi);
-        self.layout = compute_tab_layout(
-            &self.items,
-            self.width,
-            self.dpi,
-            self.show_memory_indicator,
-            self.memory_limit_enabled,
-            self.memory_over_limit,
-        );
+        self.layout = compute_tab_layout(&self.items, self.width, self.dpi);
         self.update_shield_tooltip_rect();
-        self.update_memory_tooltip_rect();
         self.rebuild_discarded_tooltips();
     }
 
@@ -232,48 +217,24 @@ impl TabBarState {
         }
     }
 
-    fn update_memory_tooltip_rect(&self) {
-        if self.tooltip.0.is_null() {
-            return;
-        }
-        let [mx, my, mw, mh] = if self.show_memory_indicator {
-            self.layout.memory_rect
-        } else {
-            [0.0; 4]
-        };
-        let ti = TTTOOLINFOW {
-            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-            hwnd: self.hwnd,
-            uId: 2,
-            rect: RECT {
-                left: mx.round() as i32,
-                top: my.round() as i32,
-                right: (mx + mw).round() as i32,
-                bottom: (my + mh).round() as i32,
-            },
-            ..Default::default()
-        };
-        unsafe {
-            SendMessageW(
-                self.tooltip,
-                TTM_NEWTOOLRECTW,
-                Some(WPARAM(0)),
-                Some(LPARAM(&ti as *const TTTOOLINFOW as isize)),
-            );
-        }
-    }
-
     fn update_dpi(&mut self, dpi: u32) {
         if dpi == 0 || dpi == self.dpi {
             return;
         }
         self.dpi = dpi;
-        let new_font = create_tab_font(dpi);
-        if !new_font.0.is_null() {
-            if !self.font.0.is_null() {
-                let _ = unsafe { DeleteObject(self.font.into()) };
+        let new_regular = create_tab_font(dpi, FW_NORMAL.0 as i32);
+        if !new_regular.0.is_null() {
+            if !self.font_regular.0.is_null() {
+                let _ = unsafe { DeleteObject(self.font_regular.into()) };
             }
-            self.font = new_font;
+            self.font_regular = new_regular;
+        }
+        let new_semibold = create_tab_font(dpi, FW_SEMIBOLD.0 as i32);
+        if !new_semibold.0.is_null() {
+            if !self.font_semibold.0.is_null() {
+                let _ = unsafe { DeleteObject(self.font_semibold.into()) };
+            }
+            self.font_semibold = new_semibold;
         }
         self.recompute_layout();
     }
@@ -294,12 +255,6 @@ impl TabBarState {
         }
         if point_in_rect(x, y, self.layout.plus_rect) {
             return Some(HitTarget::Plus);
-        }
-        if self.show_memory_indicator
-            && self.layout.memory_rect[2] > 0.0
-            && point_in_rect(x, y, self.layout.memory_rect)
-        {
-            return Some(HitTarget::Memory);
         }
         if point_in_rect(x, y, self.layout.shield_rect) {
             return Some(HitTarget::Shield);
@@ -354,14 +309,14 @@ impl TabBarState {
     fn paint_contents(&self, mem_dc: HDC, w: i32, h: i32) {
         let palette = palette_for(self.effective);
         let dpi_scale = (self.dpi as f32 / 96.0).max(1.0);
-        let tab_radius = 15.0 * dpi_scale;
+        let tab_radius = 16.0 * dpi_scale;
         let close_icon_size = 10.0 * dpi_scale;
-        let plus_icon_size = 14.0 * dpi_scale;
-        let pad_left = 12.0 * dpi_scale;
-        let pad_right = 8.0 * dpi_scale;
-        let close_gap = 4.0 * dpi_scale;
+        let plus_icon_size = 15.0 * dpi_scale;
+        let pad_left = 14.0 * dpi_scale;
+        let pad_right = 10.0 * dpi_scale;
+        let close_gap = 6.0 * dpi_scale;
 
-        let mut text_draws: Vec<(String, RECT, u32)> = Vec::with_capacity(self.items.len());
+        let mut text_draws: Vec<(String, RECT, u32, bool)> = Vec::with_capacity(self.items.len());
 
         if let Some(canvas) = GraphicsCanvas::from_hdc(mem_dc) {
             // Paint the same horizontal candy gradient as the parent window so the strip blends cleanly.
@@ -382,34 +337,36 @@ impl TabBarState {
                     Some(HitTarget::Tab(id) | HitTarget::Close(id)) if id == slot.id
                 );
                 let close_hovered = self.hovered == Some(HitTarget::Close(slot.id));
-
-                let inactive_bg = lerp_argb(
-                    palette.tab_inactive,
-                    palette.toolbar_gradient[0] & 0x00FF_FFFF,
-                    0.20,
-                );
-                let bg = if slot.is_active {
-                    palette.tab_active
-                } else if tab_hovered {
-                    palette.tab_hover
-                } else if item.is_discarded {
-                    scale_alpha(inactive_bg, 0.72)
-                } else {
-                    inactive_bg
-                };
-                canvas.rounded_rect_fill(slot.rect, tab_radius, &[bg]);
-
-                let border = if slot.is_active {
-                    palette.tab_active_border
-                } else {
-                    palette.tab_inactive_border
-                };
-                canvas.rounded_rect_stroke(slot.rect, tab_radius, border, 1.0);
+                let [tx, ty, tw, th] = slot.rect;
 
                 if slot.is_active {
-                    let [tx, ty, tw, th] = slot.rect;
-                    let inset = tab_radius.min(tw * 0.35);
+                    canvas.rounded_rect_fill(slot.rect, tab_radius, &[palette.tab_active]);
+                    canvas.rounded_rect_stroke(
+                        slot.rect,
+                        tab_radius,
+                        palette.tab_active_border,
+                        1.0 * dpi_scale,
+                    );
+                    let inset = tab_radius.min(tw * 0.38);
                     if tw > inset * 2.0 {
+                        // Top 1px inner highlight for glass pill lift.
+                        canvas.draw_line(
+                            tx + inset,
+                            ty + 1.0,
+                            tx + tw - inset,
+                            ty + 1.0,
+                            palette.tab_active_highlight,
+                            1.0,
+                        );
+                        // Soft accent glow stroke just under the pill + 2px active bar.
+                        canvas.draw_line(
+                            tx + inset * 0.85,
+                            ty + th + 0.5,
+                            tx + tw - inset * 0.85,
+                            ty + th + 0.5,
+                            scale_alpha(palette.tab_active_border, 0.45),
+                            1.0,
+                        );
                         canvas.draw_line(
                             tx + inset,
                             ty + th - 2.0,
@@ -418,6 +375,28 @@ impl TabBarState {
                             palette.tab_active_border,
                             2.0,
                         );
+                    }
+                } else {
+                    if tab_hovered {
+                        canvas.rounded_rect_fill(slot.rect, tab_radius, &[palette.tab_hover]);
+                        canvas.rounded_rect_stroke(
+                            slot.rect,
+                            tab_radius,
+                            palette.hover_glow,
+                            1.0 * dpi_scale,
+                        );
+                    } else {
+                        let inset = tab_radius.min(tw * 0.35);
+                        if tw > inset * 2.0 {
+                            canvas.draw_line(
+                                tx + inset,
+                                ty + th - 0.5,
+                                tx + tw - inset,
+                                ty + th - 0.5,
+                                palette.tab_inactive_border,
+                                1.0,
+                            );
+                        }
                     }
                 }
 
@@ -428,12 +407,14 @@ impl TabBarState {
                         canvas.rounded_rect_fill(
                             slot.close_rect,
                             cw * 0.5,
-                            &[palette.tab_close_hover],
+                            &[palette.win_close_hover],
                         );
                     }
                     let icon_x = cx + (cw - close_icon_size) * 0.5;
                     let icon_y = cy + (ch - close_icon_size) * 0.5;
-                    let close_color = if close_hovered || slot.is_active {
+                    let close_color = if close_hovered {
+                        palette.icon_on_accent
+                    } else if slot.is_active {
                         palette.address_text
                     } else {
                         palette.text_muted
@@ -441,7 +422,6 @@ impl TabBarState {
                     canvas.draw_glyph(Glyph::Close, icon_x, icon_y, close_icon_size, close_color);
                 }
 
-                let [tx, ty, tw, th] = slot.rect;
                 let mut text_left = tx + pad_left;
                 if item.is_discarded {
                     let moon_size = 13.0 * dpi_scale;
@@ -481,95 +461,38 @@ impl TabBarState {
                         bottom: (ty + th).round() as i32,
                     },
                     fg,
+                    slot.is_active,
                 ));
             }
 
-            // Plus button
+            // New Tab "+" button (32x32 accent gradient circle, white glyph, hover glow ring)
             let [px, py, pw, ph] = self.layout.plus_rect;
             let plus_hovered = self.hovered == Some(HitTarget::Plus);
             let plus_pressed = self.pressed == Some(HitTarget::Plus) && plus_hovered;
-            let plus_bg = if plus_pressed {
-                palette.btn_pressed
+            let plus_radius = pw * 0.5;
+            canvas.rounded_rect_fill(self.layout.plus_rect, plus_radius, &palette.accent_gradient);
+            if plus_pressed {
+                canvas.rounded_rect_fill(
+                    self.layout.plus_rect,
+                    plus_radius,
+                    &[palette.btn_pressed],
+                );
             } else if plus_hovered {
-                palette.hover_glow
-            } else {
-                palette.tab_inactive
-            };
-            canvas.rounded_rect_fill(self.layout.plus_rect, pw * 0.5, &[plus_bg]);
-            if plus_hovered {
+                canvas.rounded_rect_fill(self.layout.plus_rect, plus_radius, &[0x28FF_FFFF]);
                 canvas.rounded_rect_stroke(
                     [px + 0.5, py + 0.5, pw - 1.0, ph - 1.0],
-                    pw * 0.5 - 0.5,
+                    plus_radius - 0.5,
                     palette.hover_glow,
                     1.2 * dpi_scale,
                 );
-            } else {
-                canvas.rounded_rect_stroke(
-                    self.layout.plus_rect,
-                    pw * 0.5,
-                    palette.tab_inactive_border,
-                    1.0,
-                );
             }
-            let plus_fg = if plus_hovered {
-                palette.icon_on_accent
-            } else {
-                palette.icon_neutral
-            };
             canvas.draw_glyph(
                 Glyph::Plus,
                 px + (pw - plus_icon_size) * 0.5,
                 py + (ph - plus_icon_size) * 0.5,
                 plus_icon_size,
-                plus_fg,
+                palette.icon_on_accent,
             );
-
-            // Top-right Memory usage pill (28px height, left of Shield; Activity glyph on hover/limit)
-            if self.show_memory_indicator && self.layout.memory_rect[2] > 0.0 {
-                let [mx, my, mw, mh] = self.layout.memory_rect;
-                let mem_radius = mh * 0.5;
-                let mem_hovered = self.hovered == Some(HitTarget::Memory);
-                let mem_pressed = self.pressed == Some(HitTarget::Memory) && mem_hovered;
-                let pill_gradient = if self.memory_over_limit {
-                    &palette.warn_gradient
-                } else {
-                    &palette.accent_gradient
-                };
-                canvas.rounded_rect_fill(self.layout.memory_rect, mem_radius, pill_gradient);
-                if mem_pressed {
-                    canvas.rounded_rect_fill(
-                        self.layout.memory_rect,
-                        mem_radius,
-                        &[palette.btn_pressed],
-                    );
-                } else if mem_hovered {
-                    canvas.rounded_rect_fill(self.layout.memory_rect, mem_radius, &[0x36FF_FFFF]);
-                    canvas.rounded_rect_stroke(
-                        [mx + 1.0, my + 1.0, mw - 2.0, mh - 2.0],
-                        mem_radius - 1.0,
-                        0xCCFF_FFFF,
-                        1.25 * dpi_scale,
-                    );
-                }
-                let pad_x = 8.0 * dpi_scale;
-                let mut text_x = mx + pad_x;
-                let show_icon = mem_hovered || self.memory_limit_enabled || self.memory_over_limit;
-                if show_icon {
-                    let gsize = 13.0 * dpi_scale;
-                    let gy = my + (mh - gsize) * 0.5;
-                    canvas.draw_glyph(Glyph::Activity, text_x, gy, gsize, palette.icon_on_accent);
-                    text_x += gsize + 5.0 * dpi_scale;
-                }
-                let text_w = (mx + mw - pad_x - text_x).max(0.0);
-                canvas.draw_text_styled(
-                    &self.memory_label,
-                    [text_x, my, text_w, mh],
-                    10.5 * dpi_scale,
-                    palette.icon_on_accent,
-                    true,
-                    !show_icon,
-                );
-            }
 
             // Top-right Shield / Private button (34x28 pill)
             let [sx, sy, sw, sh] = self.layout.shield_rect;
@@ -671,20 +594,28 @@ impl TabBarState {
             }
         }
 
-        // Flush GDI+ before Win32 GDI DrawTextW renders ellipsized tab titles.
-        let old_font = if !self.font.0.is_null() {
-            unsafe { SelectObject(mem_dc, self.font.into()) }
+        // Flush GDI+ before Win32 GDI DrawTextW renders ellipsized tab titles (Semibold active / Regular inactive).
+        let old_font = if !self.font_regular.0.is_null() {
+            unsafe { SelectObject(mem_dc, self.font_regular.into()) }
         } else {
             Default::default()
         };
         unsafe { SetBkMode(mem_dc, TRANSPARENT) };
-        for (title, mut rect, fg) in text_draws {
+        for (title, mut rect, fg, is_active) in text_draws {
             if rect.right <= rect.left {
                 continue;
             }
             let mut wide: Vec<u16> = title.encode_utf16().collect();
             if wide.is_empty() {
                 continue;
+            }
+            let chosen_font = if is_active && !self.font_semibold.0.is_null() {
+                self.font_semibold
+            } else {
+                self.font_regular
+            };
+            if !chosen_font.0.is_null() {
+                unsafe { SelectObject(mem_dc, chosen_font.into()) };
             }
             unsafe {
                 SetTextColor(mem_dc, argb_to_colorref(fg));
@@ -696,7 +627,7 @@ impl TabBarState {
                 );
             }
         }
-        if !self.font.0.is_null() {
+        if !self.font_regular.0.is_null() {
             unsafe { SelectObject(mem_dc, old_font) };
         }
     }
@@ -704,8 +635,11 @@ impl TabBarState {
 
 impl Drop for TabBarState {
     fn drop(&mut self) {
-        if !self.font.0.is_null() {
-            let _ = unsafe { DeleteObject(self.font.into()) };
+        if !self.font_regular.0.is_null() {
+            let _ = unsafe { DeleteObject(self.font_regular.into()) };
+        }
+        if !self.font_semibold.0.is_null() {
+            let _ = unsafe { DeleteObject(self.font_semibold.into()) };
         }
     }
 }
@@ -794,94 +728,30 @@ impl TabBar {
         self.state.borrow_mut().update_dpi(dpi);
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
-
-    pub fn memory_button_screen_rect(&self) -> RECT {
-        let rect = self.state.borrow().layout.memory_rect;
-        let hwnd = self.hwnd;
-        let mut tl = POINT {
-            x: rect[0].round() as i32,
-            y: rect[1].round() as i32,
-        };
-        let mut br = POINT {
-            x: (rect[0] + rect[2]).round() as i32,
-            y: (rect[1] + rect[3]).round() as i32,
-        };
-        let _ = unsafe { ClientToScreen(hwnd, &mut tl) };
-        let _ = unsafe { ClientToScreen(hwnd, &mut br) };
-        RECT {
-            left: tl.x,
-            top: tl.y,
-            right: br.x,
-            bottom: br.y,
-        }
-    }
-
-    pub fn set_memory_indicator(
-        &self,
-        visible: bool,
-        label: Option<&str>,
-        limit_enabled: bool,
-        over_limit: bool,
-    ) -> bool {
-        let layout_changed = {
-            let mut s = self.state.borrow_mut();
-            let old_wide = s.memory_limit_enabled || s.memory_over_limit;
-            let new_wide = limit_enabled || over_limit;
-            let changed = s.show_memory_indicator != visible || (visible && old_wide != new_wide);
-            s.show_memory_indicator = visible;
-            s.memory_limit_enabled = limit_enabled;
-            s.memory_over_limit = over_limit;
-            if let Some(text) = label {
-                s.memory_label = text.to_string();
-            }
-            if !visible {
-                if s.hovered == Some(HitTarget::Memory) {
-                    s.hovered = None;
-                }
-                if s.pressed == Some(HitTarget::Memory) {
-                    s.pressed = None;
-                }
-            }
-            if changed {
-                s.recompute_layout();
-            }
-            changed
-        };
-        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
-        layout_changed
-    }
 }
 
-fn compute_tab_layout(
-    items: &[TabBarItem],
-    client_width: i32,
-    dpi: u32,
-    show_memory_indicator: bool,
-    memory_limit_enabled: bool,
-    memory_over_limit: bool,
-) -> TabStripLayout {
+fn compute_tab_layout(items: &[TabBarItem], client_width: i32, dpi: u32) -> TabStripLayout {
     let w = client_width.max(0) as f32;
     let pad_x = scale_f(8, dpi);
     let right_margin = scale_f(8, dpi);
     let gap = scale_f(4, dpi);
     let plus_gap = scale_f(6, dpi);
     let bar_h = scale_f(TAB_BAR_HEIGHT, dpi);
-    let tab_h = scale_f(30, dpi);
+    let tab_h = scale_f(32, dpi);
     let tab_y = (bar_h - tab_h) * 0.5;
-    let plus_size = scale_f(30, dpi);
+    let plus_size = scale_f(32, dpi);
     let plus_y = (bar_h - plus_size) * 0.5;
-    let close_size = scale_f(16, dpi);
+    let close_size = scale_f(18, dpi);
     let close_pad_right = scale_f(8, dpi);
     let max_tab_w = scale_f(220, dpi);
     let min_tab_w = scale_f(120, dpi);
 
-    // Top-right cluster: [Memory pill (28px H)?] [Shield (34x28)] [— (34x28)] [□ (34x28)] [× (34x28)]
+    // Top-right cluster: [Shield (34x28)] [— (34x28)] [□ (34x28)] [× (34x28)]
     let win_w = scale_f(34, dpi);
     let win_h = scale_f(28, dpi);
     let win_y = (bar_h - win_h) * 0.5;
     let win_gap = scale_f(4, dpi);
     let shield_gap = scale_f(6, dpi);
-    let mem_gap = scale_f(8, dpi);
     let cluster_gap = scale_f(10, dpi);
 
     let win_close_x = (w - right_margin - win_w).max(0.0);
@@ -894,27 +764,12 @@ fn compute_tab_layout(
     let minimize_rect = [win_min_x, win_y, win_w, win_h];
     let shield_rect = [shield_x, win_y, win_w, win_h];
 
-    let (memory_rect, right_limit) = if show_memory_indicator {
-        let mem_w = if memory_limit_enabled || memory_over_limit {
-            scale_f(126, dpi)
-        } else {
-            scale_f(108, dpi)
-        };
-        let mem_x = (shield_x - mem_gap - mem_w).max(0.0);
-        (
-            [mem_x, win_y, mem_w, win_h],
-            (mem_x - cluster_gap).max(pad_x),
-        )
-    } else {
-        ([0.0; 4], (shield_x - cluster_gap).max(pad_x))
-    };
-
+    let right_limit = (shield_x - cluster_gap).max(pad_x);
     let count = items.len();
     if count == 0 {
         return TabStripLayout {
             tabs: Vec::new(),
             plus_rect: [pad_x, plus_y, plus_size, plus_size],
-            memory_rect,
             shield_rect,
             minimize_rect,
             maximize_rect,
@@ -952,7 +807,6 @@ fn compute_tab_layout(
     TabStripLayout {
         tabs,
         plus_rect,
-        memory_rect,
         shield_rect,
         minimize_rect,
         maximize_rect,
@@ -990,28 +844,12 @@ fn create_shield_tooltip(parent: HWND, hinstance: windows::Win32::Foundation::HI
         lpszText: PWSTR(tip.as_ptr() as *mut u16),
         ..Default::default()
     };
-    let mem_tip = w!("Memory usage — click for details");
-    let mem_ti = TTTOOLINFOW {
-        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-        uFlags: TTF_SUBCLASS | TTF_TRANSPARENT,
-        hwnd: parent,
-        uId: 2,
-        hinst: hinstance,
-        lpszText: PWSTR(mem_tip.as_ptr() as *mut u16),
-        ..Default::default()
-    };
     unsafe {
         SendMessageW(
             tooltip,
             TTM_ADDTOOLW,
             Some(WPARAM(0)),
             Some(LPARAM(&ti as *const TTTOOLINFOW as isize)),
-        );
-        SendMessageW(
-            tooltip,
-            TTM_ADDTOOLW,
-            Some(WPARAM(0)),
-            Some(LPARAM(&mem_ti as *const TTTOOLINFOW as isize)),
         );
     }
     tooltip
@@ -1029,7 +867,7 @@ fn scale_f(px: i32, dpi: u32) -> f32 {
     ((px * dpi as i32) / 96) as f32
 }
 
-fn create_tab_font(dpi: u32) -> HFONT {
+fn create_tab_font(dpi: u32, weight: i32) -> HFONT {
     // 10pt Segoe UI scaled by DPI.
     let height = -((10 * dpi as i32) / 72).max(1);
     let face = to_wide("Segoe UI");
@@ -1039,7 +877,7 @@ fn create_tab_font(dpi: u32) -> HFONT {
             0,
             0,
             0,
-            FW_NORMAL.0 as i32,
+            weight,
             0,
             0,
             0,
@@ -1086,16 +924,6 @@ fn post_tab_action(parent: HWND, target: HitTarget) {
         }
         HitTarget::Plus => {
             let _ = unsafe { PostMessageW(Some(parent), WM_APP_TAB_NEW, WPARAM(0), LPARAM(0)) };
-        }
-        HitTarget::Memory => {
-            let _ = unsafe {
-                PostMessageW(
-                    Some(parent),
-                    WM_COMMAND,
-                    WPARAM(usize::from(ID_BTN_MEMORY)),
-                    LPARAM(0),
-                )
-            };
         }
         HitTarget::Shield => {
             let _ = unsafe {
@@ -1472,18 +1300,17 @@ mod tests {
                 is_discarded: true,
             },
         ];
-        let layout = compute_tab_layout(&items, 1200, 96, true, false, false);
+        let layout = compute_tab_layout(&items, 1200, 96);
         assert_eq!(layout.tabs.len(), 2);
         assert!((layout.tabs[0].rect[2] - 220.0).abs() < f32::EPSILON);
-        assert!((layout.tabs[0].rect[3] - 30.0).abs() < f32::EPSILON);
-        assert!((layout.plus_rect[2] - 30.0).abs() < f32::EPSILON);
+        assert!((layout.tabs[0].rect[3] - 32.0).abs() < f32::EPSILON);
+        assert!((layout.tabs[0].close_rect[2] - 18.0).abs() < f32::EPSILON);
+        assert!((layout.plus_rect[2] - 32.0).abs() < f32::EPSILON);
         assert!(layout.plus_rect[0] > layout.tabs[1].rect[0] + layout.tabs[1].rect[2]);
-        assert!((layout.memory_rect[3] - 28.0).abs() < f32::EPSILON);
-        assert!(layout.memory_rect[0] + layout.memory_rect[2] < layout.shield_rect[0]);
     }
 
     #[test]
-    fn shrinks_tabs_cleanly_and_toggles_memory_pill_when_crowded() {
+    fn shrinks_tabs_cleanly_when_strip_is_crowded() {
         let items: Vec<TabBarItem> = (1..=12)
             .map(|id| TabBarItem {
                 id,
@@ -1492,21 +1319,17 @@ mod tests {
                 is_discarded: false,
             })
             .collect();
-        let layout = compute_tab_layout(&items, 900, 96, true, false, false);
+        let layout = compute_tab_layout(&items, 900, 96);
         assert_eq!(layout.tabs.len(), 12);
         let last = layout.tabs.last().expect("last tab");
         assert!(last.rect[0] + last.rect[2] < layout.plus_rect[0]);
-        assert!(layout.plus_rect[0] + layout.plus_rect[2] <= layout.memory_rect[0]);
+        assert!(layout.plus_rect[0] + layout.plus_rect[2] <= layout.shield_rect[0]);
         assert_eq!(layout.shield_rect[2], 34.0);
         assert_eq!(layout.window_close_rect[2], 34.0);
         assert_eq!(
             layout.window_close_rect[0] + layout.window_close_rect[2],
             892.0
         );
-
-        let hidden = compute_tab_layout(&items, 900, 96, false, false, false);
-        assert_eq!(hidden.memory_rect[2], 0.0);
-        assert!(hidden.tabs[0].rect[2] > layout.tabs[0].rect[2]);
     }
 
     #[test]

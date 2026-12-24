@@ -12,143 +12,73 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    UpdateLayeredWindow, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_CHAR, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCDESTROY, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, UpdateLayeredWindow, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_CHAR,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::QuickLink;
+use crate::config::OmniboxFiltersConfig;
+use crate::omnibox::{
+    build_omnibox_suggestions, fetch_ddg_suggestions, should_show_omnibox, DdgSuggestionCache,
+    OmniboxFilter, OmniboxQueryContext, OmniboxSection, OmniboxSuggestion, DDG_DEBOUNCE_MS,
+};
 use crate::ui::draw::{Glyph, GraphicsCanvas};
 use crate::ui::popup_menu::monitor_work_area;
 use crate::ui::theme::EffectiveTheme;
 use crate::ui::theme_palette::{palette_for, scale_alpha};
-use crate::util::build_search_url;
 
 pub const WM_APP_AUTOCOMPLETE_SELECT: u32 = WM_APP + 21;
+const WM_APP_DDG_FETCH_DONE: u32 = WM_APP + 41;
+const TIMER_DDG_DEBOUNCE: usize = 1;
 
 const AUTOCOMPLETE_SUBCLASS_ID: usize = 2;
-const MAX_SUGGESTIONS: usize = 8;
-const MAX_AUTOCOMPLETE_INPUT_CHARS: usize = 200;
+const MAX_CARD_HEIGHT_PX: i32 = 420;
 
 static REGISTER_AUTOCOMPLETE_CLASS: Once = Once::new();
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SuggestionKind {
-    Url,
-    Search,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AutocompleteItem {
-    pub kind: SuggestionKind,
-    pub label: String,
-    pub subtitle: Option<String>,
-    pub target: String,
+pub enum AutocompleteAction {
+    ActivateRow(usize),
+    DeleteHistory(i64),
+    ToggleFilter(OmniboxFilter),
+    OpenSearchSettings,
+    RefreshDdg,
 }
 
-/// Filters quick links + builds search suggestion for the address bar autocomplete popup.
-pub fn build_suggestions(
-    raw_input: &str,
-    quick_links: &[QuickLink],
-    search_engine: &str,
-) -> Vec<AutocompleteItem> {
-    let trimmed = raw_input.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > MAX_AUTOCOMPLETE_INPUT_CHARS {
-        return Vec::new();
-    }
-    if starts_with_explicit_scheme(trimmed) {
-        return Vec::new();
-    }
-
-    let query_lower = trimmed.to_ascii_lowercase();
-    let mut prefix_matches: Vec<AutocompleteItem> = Vec::new();
-    let mut substring_matches: Vec<AutocompleteItem> = Vec::new();
-
-    for link in quick_links {
-        let title_lower = link.title.to_ascii_lowercase();
-        let display_host = strip_scheme_for_display(&link.url);
-        let host_lower = display_host.to_ascii_lowercase();
-        let url_lower = link.url.to_ascii_lowercase();
-
-        let is_prefix =
-            title_lower.starts_with(&query_lower) || host_lower.starts_with(&query_lower);
-        let is_substring = !is_prefix
-            && (title_lower.contains(&query_lower)
-                || host_lower.contains(&query_lower)
-                || url_lower.contains(&query_lower));
-
-        if is_prefix || is_substring {
-            let item = AutocompleteItem {
-                kind: SuggestionKind::Url,
-                label: link.title.clone(),
-                subtitle: Some(display_host),
-                target: link.url.clone(),
-            };
-            if is_prefix {
-                prefix_matches.push(item);
-            } else {
-                substring_matches.push(item);
-            }
-        }
-    }
-
-    let mut out: Vec<AutocompleteItem> = Vec::with_capacity(MAX_SUGGESTIONS);
-    for item in prefix_matches.into_iter().chain(substring_matches) {
-        if out.len() >= MAX_SUGGESTIONS - 1 {
-            break;
-        }
-        out.push(item);
-    }
-
-    let engine_name = search_engine_display_name(search_engine);
-    out.push(AutocompleteItem {
-        kind: SuggestionKind::Search,
-        label: format!("{trimmed} — Search with {engine_name}"),
-        subtitle: None,
-        target: build_search_url(trimmed, search_engine),
-    });
-
-    out
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HitTarget {
+    Row(usize),
+    DeleteHistory(usize),
+    Chip(OmniboxFilter),
+    Gear,
 }
 
-fn starts_with_explicit_scheme(input: &str) -> bool {
-    let lower = input.to_ascii_lowercase();
-    lower.contains("://")
-        || lower.starts_with("http:")
-        || lower.starts_with("https:")
-        || lower.starts_with("about:")
-        || lower.starts_with("file:")
-        || lower.starts_with("data:")
-        || lower.starts_with("myna:")
-        || lower.starts_with("edge:")
-        || lower.starts_with("chrome-extension:")
+#[derive(Clone, Copy)]
+struct SectionHeaderLayout {
+    top_y: f32,
+    height: f32,
+    label: &'static str,
 }
 
-fn strip_scheme_for_display(url: &str) -> String {
-    let stripped = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
-    stripped.trim_end_matches('/').to_string()
+#[derive(Clone, Copy)]
+struct RowLayout {
+    rect: [f32; 4],
+    delete_rect: Option<[f32; 4]>,
 }
 
-fn search_engine_display_name(search_engine: &str) -> &'static str {
-    match search_engine.trim().to_ascii_lowercase().as_str() {
-        "" | "duckduckgo" | "ddg" => "DuckDuckGo",
-        "google" => "Google",
-        "bing" => "Bing",
-        "brave" => "Brave",
-        "startpage" => "Startpage",
-        _ => "Custom Search",
-    }
+struct DdgFetchResult {
+    generation: u64,
+    query: String,
+    suggestions: Vec<String>,
 }
 
 struct PopupState {
@@ -156,10 +86,13 @@ struct PopupState {
     hwnd: HWND,
     effective: EffectiveTheme,
     dpi: u32,
-    items: Vec<AutocompleteItem>,
+    raw_query: String,
+    filters: OmniboxFiltersConfig,
+    items: Vec<OmniboxSuggestion>,
     selected: Option<usize>,
-    hovered: Option<usize>,
-    pressed: Option<usize>,
+    focused_chip: Option<OmniboxFilter>,
+    hovered: Option<HitTarget>,
+    pressed: Option<HitTarget>,
     tracking_mouse: bool,
     shadow: i32,
     card_w: i32,
@@ -168,22 +101,79 @@ struct PopupState {
     total_h: i32,
     screen_x: i32,
     screen_y: i32,
-    row_rects: Vec<[f32; 4]>,
-    suppress_esc_char: bool,
+    body_top: f32,
+    body_h: f32,
+    content_h: f32,
+    scroll_y: f32,
+    footer_rect: [f32; 4],
+    chip_rects: [(OmniboxFilter, [f32; 4]); 3],
+    gear_rect: [f32; 4],
+    headers: Vec<SectionHeaderLayout>,
+    rows: Vec<RowLayout>,
+    pending_action: Option<AutocompleteAction>,
+    suppress_char_mask: u8, // bit 0 = ESC, bit 1 = TAB
+    empty_from_backspace: bool,
+    ddg_cache: DdgSuggestionCache,
+    ddg_generation: u64,
+    pending_ddg_query: Option<String>,
+    ddg_enabled: bool,
 }
 
 impl PopupState {
-    fn row_at(&self, _x: f32, y: f32) -> Option<usize> {
+    fn max_scroll(&self) -> f32 {
+        (self.content_h - self.body_h).max(0.0)
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<HitTarget> {
         let cx = self.shadow as f32;
-        if _x < cx || _x > cx + self.card_w as f32 {
+        if x < cx || x > cx + self.card_w as f32 {
             return None;
         }
-        self.row_rects
-            .iter()
-            .position(|r| y >= r[1] && y <= r[1] + r[3])
+        if point_in_rect(x, y, self.gear_rect) {
+            return Some(HitTarget::Gear);
+        }
+        for &(filter, rect) in &self.chip_rects {
+            if point_in_rect(x, y, rect) {
+                return Some(HitTarget::Chip(filter));
+            }
+        }
+        if y < self.body_top || y > self.body_top + self.body_h {
+            return None;
+        }
+        let vy = y + self.scroll_y;
+        for (idx, row) in self.rows.iter().enumerate() {
+            if let Some(del) = row.delete_rect {
+                if point_in_rect(x, vy, del) {
+                    return Some(HitTarget::DeleteHistory(idx));
+                }
+            }
+            if point_in_rect(x, vy, row.rect) {
+                return Some(HitTarget::Row(idx));
+            }
+        }
+        None
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        let Some(idx) = self.selected else {
+            return;
+        };
+        let Some(row) = self.rows.get(idx) else {
+            return;
+        };
+        let top = row.rect[1];
+        let bottom = top + row.rect[3];
+        let vis_top = self.body_top + self.scroll_y;
+        let vis_bot = vis_top + self.body_h;
+        if top < vis_top {
+            self.scroll_y = (top - self.body_top).clamp(0.0, self.max_scroll());
+        } else if bottom > vis_bot {
+            self.scroll_y = (bottom - self.body_h - self.body_top).clamp(0.0, self.max_scroll());
+        }
     }
 
     fn move_selection(&mut self, delta: isize) {
+        self.focused_chip = None;
         if self.items.is_empty() {
             self.selected = None;
             return;
@@ -192,18 +182,32 @@ impl PopupState {
         self.selected = match (self.selected, delta > 0) {
             (None, true) => Some(0),
             (None, false) => Some(len - 1),
-            (Some(idx), true) => {
-                if idx + 1 >= len {
+            (Some(idx), true) => Some((idx + 1) % len),
+            (Some(idx), false) => Some(if idx == 0 { len - 1 } else { idx - 1 }),
+        };
+        self.ensure_selected_visible();
+    }
+
+    fn cycle_chip(&mut self, backwards: bool) {
+        const ORDER: [OmniboxFilter; 3] = [
+            OmniboxFilter::History,
+            OmniboxFilter::Bookmarks,
+            OmniboxFilter::Tabs,
+        ];
+        self.focused_chip = match self.focused_chip {
+            None => Some(if backwards { ORDER[2] } else { ORDER[0] }),
+            Some(cur) => {
+                let pos = ORDER.iter().position(|&f| f == cur).unwrap_or(0);
+                if backwards {
+                    if pos == 0 {
+                        None
+                    } else {
+                        Some(ORDER[pos - 1])
+                    }
+                } else if pos + 1 >= ORDER.len() {
                     None
                 } else {
-                    Some(idx + 1)
-                }
-            }
-            (Some(idx), false) => {
-                if idx == 0 {
-                    None
-                } else {
-                    Some(idx - 1)
+                    Some(ORDER[pos + 1])
                 }
             }
         };
@@ -213,18 +217,63 @@ impl PopupState {
         let dpi = self.dpi;
         let pad_x = scale(6, dpi);
         let pad_y = scale(6, dpi);
-        let row_h = scale(32, dpi);
-        let row_gap = scale(2, dpi);
+        let row_h = scale(40, dpi);
+        let header_h = scale(28, dpi);
+        let footer_h = scale(28, dpi);
+        let divider_h = scale(1, dpi);
         let shadow = scale(8, dpi);
 
-        let anchor_w = (anchor_rect.right - anchor_rect.left).max(scale(220, dpi));
+        let anchor_w = (anchor_rect.right - anchor_rect.left).max(scale(320, dpi));
         let card_w = anchor_w;
-        let count = self.items.len() as i32;
-        let card_h = if count > 0 {
-            pad_y * 2 + count * row_h + (count - 1).max(0) * row_gap
-        } else {
-            pad_y * 2
-        };
+
+        self.headers.clear();
+        self.rows.clear();
+
+        let rx = (shadow + pad_x) as f32;
+        let rw = (card_w - pad_x * 2) as f32;
+        let del_size = scale(20, dpi) as f32;
+        let del_pad = scale(8, dpi) as f32;
+
+        let body_top = (shadow + pad_y) as f32;
+        let mut cur_y = body_top;
+        let mut last_section: Option<OmniboxSection> = None;
+
+        for item in &self.items {
+            if last_section != Some(item.section) {
+                last_section = Some(item.section);
+                if let Some(label) = item.section.header_label() {
+                    self.headers.push(SectionHeaderLayout {
+                        top_y: cur_y,
+                        height: header_h as f32,
+                        label,
+                    });
+                    cur_y += header_h as f32;
+                }
+            }
+            let delete_rect =
+                if item.section == OmniboxSection::History && item.history_id.is_some() {
+                    Some([
+                        rx + rw - del_pad - del_size,
+                        cur_y + (row_h as f32 - del_size) * 0.5,
+                        del_size,
+                        del_size,
+                    ])
+                } else {
+                    None
+                };
+            self.rows.push(RowLayout {
+                rect: [rx, cur_y, rw, row_h as f32],
+                delete_rect,
+            });
+            cur_y += row_h as f32;
+        }
+
+        let content_h = (cur_y - body_top).max(row_h as f32);
+        let max_card_h = scale(MAX_CARD_HEIGHT_PX, dpi);
+        let chrome_h = pad_y * 2 + divider_h + footer_h;
+        let max_body_h = (max_card_h - chrome_h).max(row_h);
+        let body_h_i32 = (content_h.round() as i32).min(max_body_h);
+        let card_h = chrome_h + body_h_i32;
 
         let work = monitor_work_area(self.main_hwnd);
         let gap = scale(4, dpi);
@@ -248,13 +297,38 @@ impl PopupState {
         self.total_h = card_h + shadow * 2;
         self.screen_x = card_x - shadow;
         self.screen_y = card_y - shadow;
+        self.body_top = body_top;
+        self.body_h = body_h_i32 as f32;
+        self.content_h = content_h;
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
 
-        self.row_rects.clear();
-        let rx = (shadow + pad_x) as f32;
-        let rw = (card_w - pad_x * 2) as f32;
-        for idx in 0..self.items.len() {
-            let ry = (shadow + pad_y + (idx as i32) * (row_h + row_gap)) as f32;
-            self.row_rects.push([rx, ry, rw, row_h as f32]);
+        let fy = (shadow + pad_y + body_h_i32 + divider_h) as f32;
+        let fh = footer_h as f32;
+        self.footer_rect = [rx, fy, rw, fh];
+
+        let gear_size = scale(22, dpi) as f32;
+        self.gear_rect = [
+            rx + rw - scale(4, dpi) as f32 - gear_size,
+            fy + (fh - gear_size) * 0.5,
+            gear_size,
+            gear_size,
+        ];
+
+        let label_reserve = scale(112, dpi) as f32;
+        let chip_h = scale(20, dpi) as f32;
+        let chip_y = fy + (fh - chip_h) * 0.5;
+        let chip_gap = scale(6, dpi) as f32;
+        let mut cx = rx + scale(8, dpi) as f32 + label_reserve;
+        let specs = [
+            (OmniboxFilter::History, scale(74, dpi) as f32),
+            (OmniboxFilter::Bookmarks, scale(82, dpi) as f32),
+            (OmniboxFilter::Tabs, scale(62, dpi) as f32),
+        ];
+        for (i, (kind, w)) in specs.into_iter().enumerate() {
+            let max_w = (self.gear_rect[0] - chip_gap - cx).max(0.0);
+            let actual_w = w.min(max_w);
+            self.chip_rects[i] = (kind, [cx, chip_y, actual_w, chip_h]);
+            cx += actual_w + chip_gap;
         }
     }
 
@@ -375,13 +449,40 @@ impl PopupState {
         canvas.rounded_rect_fill_vertical(card_rect, radius, &palette.popup_gradient);
         canvas.rounded_rect_stroke(card_rect, radius, palette.popup_border, 1.0 * dpi_scale);
 
-        let icon_size = 16.0 * dpi_scale;
+        let body_bot = self.body_top + self.body_h;
+
+        // Section headers
+        for hdr in &self.headers {
+            let hy = hdr.top_y - self.scroll_y;
+            if hy + hdr.height <= self.body_top || hy >= body_bot {
+                continue;
+            }
+            canvas.draw_text_ellipsized(
+                hdr.label,
+                [cx + 16.0 * dpi_scale, hy, cw - 32.0 * dpi_scale, hdr.height],
+                12.0 * dpi_scale,
+                palette.text_muted,
+                true,
+            );
+        }
+
+        // Suggestion rows (40px height, 20x20 icon, bold 10pt title + 9pt muted subtitle)
+        let icon_size = 20.0 * dpi_scale;
         let pad_x = 12.0 * dpi_scale;
         let icon_gap = 10.0 * dpi_scale;
         let item_radius = 8.0 * dpi_scale;
+        let query = self.raw_query.trim();
 
-        for (idx, (item, &row)) in self.items.iter().zip(self.row_rects.iter()).enumerate() {
-            let is_active = self.selected == Some(idx) || self.hovered == Some(idx);
+        for (idx, (item, layout)) in self.items.iter().zip(self.rows.iter()).enumerate() {
+            let ry = layout.rect[1] - self.scroll_y;
+            if ry + layout.rect[3] <= self.body_top || ry >= body_bot {
+                continue;
+            }
+            let row = [layout.rect[0], ry, layout.rect[2], layout.rect[3]];
+            let is_active = self.selected == Some(idx)
+                || self.hovered == Some(HitTarget::Row(idx))
+                || self.hovered == Some(HitTarget::DeleteHistory(idx));
+
             if is_active {
                 canvas.rounded_rect_fill(row, item_radius, &[palette.tab_hover]);
                 canvas.rounded_rect_stroke(
@@ -394,11 +495,17 @@ impl PopupState {
 
             let icon_x = row[0] + pad_x;
             let icon_y = row[1] + (row[3] - icon_size) * 0.5;
-            let glyph = match item.kind {
-                SuggestionKind::Url => Glyph::Globe,
-                SuggestionKind::Search => Glyph::Search,
+            let glyph = match item.section {
+                OmniboxSection::Typed => match item.subtitle {
+                    Some(_) => Glyph::Globe,
+                    None => Glyph::Search,
+                },
+                OmniboxSection::Tabs | OmniboxSection::QuickLinks => Glyph::Globe,
+                OmniboxSection::Bookmarks => Glyph::Star,
+                OmniboxSection::History => Glyph::Clock,
+                OmniboxSection::SearchSuggestions => Glyph::Search,
             };
-            let icon_color = if is_active {
+            let icon_color = if item.section == OmniboxSection::Bookmarks || is_active {
                 palette.address_focus_border
             } else {
                 palette.icon_neutral
@@ -406,37 +513,183 @@ impl PopupState {
             canvas.draw_glyph(glyph, icon_x, icon_y, icon_size, icon_color);
 
             let text_x = icon_x + icon_size + icon_gap;
-            let right_edge = row[0] + row[2] - pad_x;
-
-            if let Some(sub) = item.subtitle.as_deref() {
-                let title_w = ((right_edge - text_x) * 0.45).max(80.0 * dpi_scale);
-                canvas.draw_text_styled(
-                    &item.label,
-                    [text_x, row[1], title_w, row[3]],
-                    11.0 * dpi_scale,
-                    palette.popup_text,
-                    true,
-                    false,
+            let mut right_edge = row[0] + row[2] - pad_x;
+            if let Some(del_rect) = layout.delete_rect {
+                let dr = [
+                    del_rect[0],
+                    del_rect[1] - self.scroll_y,
+                    del_rect[2],
+                    del_rect[3],
+                ];
+                let del_hovered = self.hovered == Some(HitTarget::DeleteHistory(idx));
+                if del_hovered {
+                    canvas.rounded_rect_fill(dr, dr[2] * 0.5, &[palette.win_close_hover]);
+                }
+                let x_size = 11.0 * dpi_scale;
+                canvas.draw_glyph(
+                    Glyph::Close,
+                    dr[0] + (dr[2] - x_size) * 0.5,
+                    dr[1] + (dr[3] - x_size) * 0.5,
+                    x_size,
+                    if del_hovered {
+                        palette.icon_on_accent
+                    } else {
+                        palette.text_muted
+                    },
                 );
-                let sub_x = text_x + title_w + 8.0 * dpi_scale;
-                let sub_w = (right_edge - sub_x).max(0.0);
-                if sub_w > 24.0 * dpi_scale {
-                    canvas.draw_text(
+                right_edge = dr[0] - 6.0 * dpi_scale;
+            }
+
+            let text_w = (right_edge - text_x).max(0.0);
+            if text_w > 12.0 {
+                if let Some(sub) = item.subtitle.as_deref() {
+                    let top_h = row[3] * 0.54;
+                    let bot_h = row[3] - top_h;
+                    canvas.draw_text_highlighted(
+                        &item.title,
+                        [text_x, row[1] + 2.0 * dpi_scale, text_w, top_h],
+                        13.0 * dpi_scale,
+                        palette.popup_text,
+                        palette.popup_text,
+                        true,
+                        query,
+                    );
+                    canvas.draw_text_highlighted(
                         sub,
-                        [sub_x, row[1], sub_w, row[3]],
-                        10.0 * dpi_scale,
+                        [text_x, row[1] + top_h - 1.0 * dpi_scale, text_w, bot_h],
+                        11.5 * dpi_scale,
                         palette.text_muted,
+                        palette.popup_text,
+                        false,
+                        query,
+                    );
+                } else {
+                    canvas.draw_text_highlighted(
+                        &item.title,
+                        [text_x, row[1], text_w, row[3]],
+                        13.0 * dpi_scale,
+                        palette.popup_text,
+                        palette.popup_text,
+                        true,
+                        query,
                     );
                 }
-            } else {
-                canvas.draw_text(
-                    &item.label,
-                    [text_x, row[1], (right_edge - text_x).max(0.0), row[3]],
-                    11.0 * dpi_scale,
-                    palette.popup_text,
-                );
             }
         }
+
+        // Scrollbar thumb when rows overflow 420px
+        let max_scroll = self.max_scroll();
+        if max_scroll > 0.0 && self.content_h > 0.0 {
+            let track_w = 4.0 * dpi_scale;
+            let track_x = cx + cw - track_w - 3.0 * dpi_scale;
+            let thumb_h = ((self.body_h / self.content_h) * self.body_h).max(20.0 * dpi_scale);
+            let thumb_y = self.body_top + (self.scroll_y / max_scroll) * (self.body_h - thumb_h);
+            canvas.rounded_rect_fill(
+                [track_x, thumb_y, track_w, thumb_h],
+                track_w * 0.5,
+                &[palette.scrollbar_thumb],
+            );
+        }
+
+        // Footer divider & 28px filter chips strip
+        let div_y = self.footer_rect[1] - 1.0;
+        canvas.draw_line(
+            cx + 10.0 * dpi_scale,
+            div_y,
+            cx + cw - 10.0 * dpi_scale,
+            div_y,
+            palette.popup_divider,
+            1.0,
+        );
+
+        let [fx, fy, _fw, fh] = self.footer_rect;
+        canvas.draw_text_ellipsized(
+            "Filter your search:",
+            [fx + 8.0 * dpi_scale, fy, 110.0 * dpi_scale, fh],
+            11.5 * dpi_scale,
+            palette.text_muted,
+            false,
+        );
+
+        for &(filter, rect) in &self.chip_rects {
+            if rect[2] <= 0.0 {
+                continue;
+            }
+            let active = match filter {
+                OmniboxFilter::History => self.filters.history,
+                OmniboxFilter::Bookmarks => self.filters.bookmarks,
+                OmniboxFilter::Tabs => self.filters.tabs,
+            };
+            let focused = self.focused_chip == Some(filter);
+            let hovered = self.hovered == Some(HitTarget::Chip(filter));
+            let radius = rect[3] * 0.5;
+            if active {
+                canvas.rounded_rect_fill(rect, radius, &palette.accent_gradient);
+            } else if hovered {
+                canvas.rounded_rect_fill(rect, radius, &[palette.tab_hover]);
+            }
+            if focused {
+                canvas.rounded_rect_stroke(
+                    rect,
+                    radius,
+                    palette.address_focus_border,
+                    1.5 * dpi_scale,
+                );
+            } else if !active {
+                canvas.rounded_rect_stroke(rect, radius, palette.pill_border, 1.0 * dpi_scale);
+            }
+
+            let fg = if active {
+                palette.icon_on_accent
+            } else {
+                palette.text_muted
+            };
+            let g = match filter {
+                OmniboxFilter::History => Glyph::Clock,
+                OmniboxFilter::Bookmarks => Glyph::Star,
+                OmniboxFilter::Tabs => Glyph::Tab,
+            };
+            let gsize = 11.0 * dpi_scale;
+            let gx = rect[0] + 7.0 * dpi_scale;
+            let gy = rect[1] + (rect[3] - gsize) * 0.5;
+            canvas.draw_glyph(g, gx, gy, gsize, fg);
+            let lbl = match filter {
+                OmniboxFilter::History => "History",
+                OmniboxFilter::Bookmarks => "Favorites",
+                OmniboxFilter::Tabs => "Tabs",
+            };
+            let tx = gx + gsize + 4.0 * dpi_scale;
+            let tw = (rect[0] + rect[2] - 6.0 * dpi_scale - tx).max(0.0);
+            canvas.draw_text_ellipsized(
+                lbl,
+                [tx, rect[1], tw, rect[3]],
+                11.0 * dpi_scale,
+                fg,
+                active,
+            );
+        }
+
+        // Right-side gear button -> myna://settings -> Search
+        let gear_hovered = self.hovered == Some(HitTarget::Gear);
+        if gear_hovered {
+            canvas.rounded_rect_fill(
+                self.gear_rect,
+                self.gear_rect[2] * 0.5,
+                &[palette.tab_hover],
+            );
+        }
+        let gsize = 14.0 * dpi_scale;
+        canvas.draw_glyph(
+            Glyph::Gear,
+            self.gear_rect[0] + (self.gear_rect[2] - gsize) * 0.5,
+            self.gear_rect[1] + (self.gear_rect[3] - gsize) * 0.5,
+            gsize,
+            if gear_hovered {
+                palette.address_focus_border
+            } else {
+                palette.text_muted
+            },
+        );
     }
 }
 
@@ -490,8 +743,11 @@ impl AutocompletePopup {
             hwnd: popup_hwnd,
             effective,
             dpi,
+            raw_query: String::new(),
+            filters: OmniboxFiltersConfig::default(),
             items: Vec::new(),
             selected: None,
+            focused_chip: None,
             hovered: None,
             pressed: None,
             tracking_mouse: false,
@@ -502,8 +758,26 @@ impl AutocompletePopup {
             total_h: 0,
             screen_x: 0,
             screen_y: 0,
-            row_rects: Vec::new(),
-            suppress_esc_char: false,
+            body_top: 0.0,
+            body_h: 0.0,
+            content_h: 0.0,
+            scroll_y: 0.0,
+            footer_rect: [0.0; 4],
+            chip_rects: [
+                (OmniboxFilter::History, [0.0; 4]),
+                (OmniboxFilter::Bookmarks, [0.0; 4]),
+                (OmniboxFilter::Tabs, [0.0; 4]),
+            ],
+            gear_rect: [0.0; 4],
+            headers: Vec::new(),
+            rows: Vec::new(),
+            pending_action: None,
+            suppress_char_mask: 0,
+            empty_from_backspace: false,
+            ddg_cache: DdgSuggestionCache::new(),
+            ddg_generation: 0,
+            pending_ddg_query: None,
+            ddg_enabled: true,
         }));
 
         let ptr = Box::into_raw(Box::new(Rc::clone(&state)));
@@ -525,33 +799,80 @@ impl AutocompletePopup {
         })
     }
 
-    pub fn update_suggestions(
+    pub fn update_omnibox(
         &self,
-        raw_input: &str,
-        quick_links: &[QuickLink],
-        search_engine: &str,
+        ctx: &OmniboxQueryContext<'_>,
+        schedule_ddg_fetch: bool,
         anchor_rect: RECT,
         effective: EffectiveTheme,
         dpi: u32,
     ) {
-        let items = build_suggestions(raw_input, quick_links, search_engine);
+        if !should_show_omnibox(ctx.raw_input) {
+            self.hide();
+            return;
+        }
+        let empty_from_bs = self.state.borrow().empty_from_backspace;
+        if ctx.raw_input.trim().is_empty() && empty_from_bs {
+            self.hide();
+            return;
+        }
+
+        let trimmed = ctx.raw_input.trim();
+        let cached_ddg = if ctx.show_search_suggestions {
+            self.state.borrow_mut().ddg_cache.get(trimmed)
+        } else {
+            None
+        };
+        let effective_ddg = cached_ddg.as_deref().unwrap_or(ctx.ddg_suggestions);
+
+        let merged_ctx = OmniboxQueryContext {
+            ddg_suggestions: effective_ddg,
+            ..*ctx
+        };
+        let items = build_omnibox_suggestions(&merged_ctx);
         if items.is_empty() {
             self.hide();
             return;
         }
 
-        let (sx, sy, tw, th) = {
+        let (sx, sy, tw, th, need_timer) = {
             let mut s = self.state.borrow_mut();
             s.effective = effective;
             s.dpi = dpi;
+            s.raw_query = ctx.raw_input.to_string();
+            s.filters = ctx.filters.clone();
+            s.ddg_enabled = ctx.show_search_suggestions;
             s.items = items;
-            s.selected = None;
+            s.selected = Some(0);
             s.hovered = None;
             s.pressed = None;
+            s.scroll_y = 0.0;
+            s.empty_from_backspace = false;
+
+            let need_timer =
+                schedule_ddg_fetch && ctx.show_search_suggestions && cached_ddg.is_none();
+            if need_timer {
+                s.ddg_generation = s.ddg_generation.wrapping_add(1);
+                s.pending_ddg_query = Some(trimmed.to_string());
+            } else if !ctx.show_search_suggestions {
+                s.pending_ddg_query = None;
+            }
+
             s.recompute_geometry(anchor_rect);
             s.render_layered();
-            (s.screen_x, s.screen_y, s.total_w, s.total_h)
+            (s.screen_x, s.screen_y, s.total_w, s.total_h, need_timer)
         };
+
+        if need_timer {
+            unsafe {
+                SetTimer(
+                    Some(self.popup_hwnd),
+                    TIMER_DDG_DEBOUNCE,
+                    DDG_DEBOUNCE_MS,
+                    None,
+                );
+            }
+        }
 
         let _ = unsafe {
             SetWindowPos(
@@ -566,25 +887,38 @@ impl AutocompletePopup {
         };
     }
 
+    pub fn cached_ddg_for(&self, raw_input: &str) -> Vec<String> {
+        self.state
+            .borrow_mut()
+            .ddg_cache
+            .get(raw_input.trim())
+            .unwrap_or_default()
+    }
+
+    pub fn take_pending_action(&self) -> Option<AutocompleteAction> {
+        self.state.borrow_mut().pending_action.take()
+    }
+
+    pub fn suggestion_at(&self, index: usize) -> Option<OmniboxSuggestion> {
+        self.state.borrow().items.get(index).cloned()
+    }
+
     pub fn hide(&self) {
         if !self.popup_hwnd.0.is_null() {
+            let _ = unsafe { KillTimer(Some(self.popup_hwnd), TIMER_DDG_DEBOUNCE) };
             {
                 let mut s = self.state.borrow_mut();
                 s.items.clear();
+                s.headers.clear();
+                s.rows.clear();
                 s.selected = None;
+                s.focused_chip = None;
                 s.hovered = None;
                 s.pressed = None;
+                s.pending_ddg_query = None;
             }
             let _ = unsafe { ShowWindow(self.popup_hwnd, SW_HIDE) };
         }
-    }
-
-    pub fn item_target(&self, index: usize) -> Option<String> {
-        self.state
-            .borrow()
-            .items
-            .get(index)
-            .map(|item| item.target.clone())
     }
 
     pub fn set_theme(&self, effective: EffectiveTheme, dpi: u32) {
@@ -609,6 +943,7 @@ impl AutocompletePopup {
             };
         }
         if !self.popup_hwnd.0.is_null() {
+            let _ = unsafe { KillTimer(Some(self.popup_hwnd), TIMER_DDG_DEBOUNCE) };
             let _ = unsafe { DestroyWindow(self.popup_hwnd) };
         }
     }
@@ -627,6 +962,27 @@ fn scale(px: i32, dpi: u32) -> i32 {
     ((px as f32) * (dpi as f32 / 96.0)).round() as i32
 }
 
+fn point_in_rect(x: f32, y: f32, rect: [f32; 4]) -> bool {
+    x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
+}
+
+fn dispatch_action(s: &mut PopupState, action: AutocompleteAction) {
+    let wparam = match &action {
+        AutocompleteAction::ActivateRow(idx) => *idx,
+        _ => usize::MAX,
+    };
+    let main_hwnd = s.main_hwnd;
+    s.pending_action = Some(action);
+    let _ = unsafe {
+        PostMessageW(
+            Some(main_hwnd),
+            WM_APP_AUTOCOMPLETE_SELECT,
+            WPARAM(wparam),
+            LPARAM(0),
+        )
+    };
+}
+
 unsafe extern "system" fn autocomplete_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -636,17 +992,89 @@ unsafe extern "system" fn autocomplete_wnd_proc(
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER => {
+            if wparam.0 == TIMER_DDG_DEBOUNCE {
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_DDG_DEBOUNCE) };
+                if let Some(state) = get_state(hwnd) {
+                    let job = {
+                        let mut s = state.borrow_mut();
+                        if !s.ddg_enabled {
+                            None
+                        } else {
+                            s.pending_ddg_query
+                                .take()
+                                .map(|q| (hwnd.0 as usize, s.ddg_generation, q))
+                        }
+                    };
+                    if let Some((raw_hwnd, gen, query)) = job {
+                        std::thread::spawn(move || {
+                            let suggestions = fetch_ddg_suggestions(&query);
+                            let res = Box::new(DdgFetchResult {
+                                generation: gen,
+                                query,
+                                suggestions,
+                            });
+                            let ptr = Box::into_raw(res) as isize;
+                            let target = HWND(raw_hwnd as *mut c_void);
+                            if unsafe {
+                                PostMessageW(
+                                    Some(target),
+                                    WM_APP_DDG_FETCH_DONE,
+                                    WPARAM(0),
+                                    LPARAM(ptr),
+                                )
+                            }
+                            .is_err()
+                            {
+                                drop(unsafe { Box::from_raw(ptr as *mut DdgFetchResult) });
+                            }
+                        });
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_APP_DDG_FETCH_DONE => {
+            if lparam.0 != 0 {
+                let res = *unsafe { Box::from_raw(lparam.0 as *mut DdgFetchResult) };
+                if let Some(state) = get_state(hwnd) {
+                    let mut s = state.borrow_mut();
+                    s.ddg_cache.insert(&res.query, res.suggestions);
+                    if s.ddg_generation == res.generation
+                        && s.raw_query.trim().eq_ignore_ascii_case(res.query.trim())
+                        && unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    {
+                        dispatch_action(&mut s, AutocompleteAction::RefreshDdg);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            if let Some(state) = get_state(hwnd) {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                let mut s = state.borrow_mut();
+                let step = 40.0 * (s.dpi as f32 / 96.0).max(1.0);
+                if delta > 0 {
+                    s.scroll_y = (s.scroll_y - step).max(0.0);
+                } else if delta < 0 {
+                    s.scroll_y = (s.scroll_y + step).min(s.max_scroll());
+                }
+                s.render_layered();
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             if let Some(state) = get_state(hwnd) {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 let (changed, need_track) = {
                     let mut s = state.borrow_mut();
-                    let hit = s.row_at(x, y);
+                    let hit = s.hit_test(x, y);
                     let changed = hit != s.hovered;
                     s.hovered = hit;
-                    if hit.is_some() {
-                        s.selected = hit;
+                    if let Some(HitTarget::Row(idx)) = hit {
+                        s.selected = Some(idx);
                     }
                     let need_track = !s.tracking_mouse;
                     s.tracking_mouse = true;
@@ -683,7 +1111,7 @@ unsafe extern "system" fn autocomplete_wnd_proc(
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 let mut s = state.borrow_mut();
-                s.pressed = s.row_at(x, y);
+                s.pressed = s.hit_test(x, y);
             }
             return LRESULT(0);
         }
@@ -691,28 +1119,34 @@ unsafe extern "system" fn autocomplete_wnd_proc(
             if let Some(state) = get_state(hwnd) {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let selection = {
-                    let mut s = state.borrow_mut();
-                    let pressed = s.pressed.take();
-                    match (pressed, s.row_at(x, y)) {
-                        (Some(a), Some(b)) if a == b => Some((s.main_hwnd, a)),
-                        _ => None,
+                let mut s = state.borrow_mut();
+                let pressed = s.pressed.take();
+                let hit = s.hit_test(x, y);
+                if let (Some(a), Some(b)) = (pressed, hit) {
+                    if a == b {
+                        match a {
+                            HitTarget::Row(idx) => {
+                                dispatch_action(&mut s, AutocompleteAction::ActivateRow(idx));
+                            }
+                            HitTarget::DeleteHistory(idx) => {
+                                if let Some(hid) = s.items.get(idx).and_then(|it| it.history_id) {
+                                    dispatch_action(&mut s, AutocompleteAction::DeleteHistory(hid));
+                                }
+                            }
+                            HitTarget::Chip(filter) => {
+                                dispatch_action(&mut s, AutocompleteAction::ToggleFilter(filter));
+                            }
+                            HitTarget::Gear => {
+                                dispatch_action(&mut s, AutocompleteAction::OpenSearchSettings);
+                            }
+                        }
                     }
-                };
-                if let Some((main_hwnd, idx)) = selection {
-                    let _ = unsafe {
-                        PostMessageW(
-                            Some(main_hwnd),
-                            WM_APP_AUTOCOMPLETE_SELECT,
-                            WPARAM(idx),
-                            LPARAM(0),
-                        )
-                    };
                 }
             }
             return LRESULT(0);
         }
         WM_NCDESTROY => {
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_DDG_DEBOUNCE) };
             let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
                 as *mut Rc<RefCell<PopupState>>;
             if !ptr.is_null() {
@@ -736,17 +1170,31 @@ unsafe extern "system" fn autocomplete_edit_subclass_proc(
 
     match msg {
         WM_CHAR => {
-            if wparam.0 == 0x1B {
+            if wparam.0 == 0x1B || wparam.0 == 0x09 {
                 if let Some(state) = get_state(popup_hwnd) {
                     let mut s = state.borrow_mut();
-                    if s.suppress_esc_char {
-                        s.suppress_esc_char = false;
+                    let bit = if wparam.0 == 0x1B { 1 } else { 2 };
+                    if (s.suppress_char_mask & bit) != 0 {
+                        s.suppress_char_mask &= !bit;
                         return LRESULT(0);
                     }
                 }
             }
         }
         WM_KEYDOWN => {
+            if wparam.0 == usize::from(VK_BACK.0) {
+                if let Some(state) = get_state(popup_hwnd) {
+                    state.borrow_mut().empty_from_backspace = true;
+                }
+            } else if wparam.0 != usize::from(VK_SHIFT.0)
+                && wparam.0 != usize::from(VK_CONTROL.0)
+                && wparam.0 != usize::from(VK_MENU.0)
+            {
+                if let Some(state) = get_state(popup_hwnd) {
+                    state.borrow_mut().empty_from_backspace = false;
+                }
+            }
+
             let visible =
                 !popup_hwnd.0.is_null() && unsafe { IsWindowVisible(popup_hwnd) }.as_bool();
             if visible {
@@ -778,12 +1226,35 @@ unsafe extern "system" fn autocomplete_edit_subclass_proc(
                         }
                         return LRESULT(0);
                     }
+                    if wparam.0 == usize::from(VK_TAB.0) {
+                        let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
+                        let alt = unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0;
+                        if !ctrl && !alt {
+                            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+                            let mut s = state.borrow_mut();
+                            s.suppress_char_mask |= 2;
+                            s.cycle_chip(shift);
+                            s.render_layered();
+                            return LRESULT(0);
+                        }
+                    }
+                    if wparam.0 == usize::from(VK_SPACE.0) {
+                        let focused = state.borrow().focused_chip;
+                        if let Some(filter) = focused {
+                            let mut s = state.borrow_mut();
+                            dispatch_action(&mut s, AutocompleteAction::ToggleFilter(filter));
+                            return LRESULT(0);
+                        }
+                    }
                     if wparam.0 == usize::from(VK_ESCAPE.0) {
                         {
                             let mut s = state.borrow_mut();
-                            s.suppress_esc_char = true;
+                            s.suppress_char_mask |= 1;
                             s.items.clear();
+                            s.headers.clear();
+                            s.rows.clear();
                             s.selected = None;
+                            s.focused_chip = None;
                             s.hovered = None;
                             s.pressed = None;
                         }
@@ -791,19 +1262,18 @@ unsafe extern "system" fn autocomplete_edit_subclass_proc(
                         return LRESULT(0);
                     }
                     if wparam.0 == usize::from(VK_RETURN.0) {
-                        let selected = {
+                        let (chip_focus, selected) = {
                             let s = state.borrow();
-                            s.selected.map(|idx| (s.main_hwnd, idx))
+                            (s.focused_chip, s.selected)
                         };
-                        if let Some((main_hwnd, idx)) = selected {
-                            let _ = unsafe {
-                                PostMessageW(
-                                    Some(main_hwnd),
-                                    WM_APP_AUTOCOMPLETE_SELECT,
-                                    WPARAM(idx),
-                                    LPARAM(0),
-                                )
-                            };
+                        if let Some(filter) = chip_focus {
+                            let mut s = state.borrow_mut();
+                            dispatch_action(&mut s, AutocompleteAction::ToggleFilter(filter));
+                            return LRESULT(0);
+                        }
+                        if let Some(idx) = selected {
+                            let mut s = state.borrow_mut();
+                            dispatch_action(&mut s, AutocompleteAction::ActivateRow(idx));
                             return LRESULT(0);
                         }
                         {
@@ -822,7 +1292,10 @@ unsafe extern "system" fn autocomplete_edit_subclass_proc(
             if let Some(state) = get_state(popup_hwnd) {
                 let mut s = state.borrow_mut();
                 s.items.clear();
+                s.headers.clear();
+                s.rows.clear();
                 s.selected = None;
+                s.focused_chip = None;
                 s.hovered = None;
                 s.pressed = None;
             }
@@ -847,51 +1320,22 @@ mod tests {
     use crate::config::default_newtab_links;
 
     #[test]
-    fn filters_quick_links_and_appends_search_suggestion() {
+    fn quick_links_serve_as_fallback_and_caps_total_rows() {
         let links = default_newtab_links();
-        let items = build_suggestions("git", &links, "duckduckgo");
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].kind, SuggestionKind::Url);
-        assert_eq!(items[0].label, "GitHub");
-        assert_eq!(items[0].target, "https://github.com");
-        assert_eq!(items[1].kind, SuggestionKind::Search);
-        assert_eq!(items[1].label, "git — Search with DuckDuckGo");
-        assert_eq!(items[1].target, "https://duckduckgo.com/?q=git");
-    }
-
-    #[test]
-    fn query_with_no_link_match_returns_search_suggestion_only() {
-        let links = default_newtab_links();
-        let items = build_suggestions("hello world", &links, "duckduckgo");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].kind, SuggestionKind::Search);
-        assert_eq!(items[0].label, "hello world — Search with DuckDuckGo");
-        assert_eq!(items[0].target, "https://duckduckgo.com/?q=hello+world");
-    }
-
-    #[test]
-    fn suppresses_empty_scheme_and_overlong_inputs() {
-        let links = default_newtab_links();
-        assert!(build_suggestions("", &links, "duckduckgo").is_empty());
-        assert!(build_suggestions("   ", &links, "duckduckgo").is_empty());
-        assert!(build_suggestions("https://github.com", &links, "duckduckgo").is_empty());
-        assert!(build_suggestions("http://example.com", &links, "duckduckgo").is_empty());
-        assert!(build_suggestions("myna://settings", &links, "duckduckgo").is_empty());
-        let long_url = "a".repeat(201);
-        assert!(build_suggestions(&long_url, &links, "duckduckgo").is_empty());
-    }
-
-    #[test]
-    fn caps_total_suggestions_at_eight() {
-        let links: Vec<QuickLink> = (0..12)
-            .map(|i| QuickLink {
-                title: format!("Site {i}"),
-                url: format!("https://site{i}.example.com"),
-            })
-            .collect();
-        let items = build_suggestions("site", &links, "google");
-        assert_eq!(items.len(), 8);
-        assert_eq!(items[7].kind, SuggestionKind::Search);
-        assert_eq!(items[7].label, "site — Search with Google");
+        let filters = OmniboxFiltersConfig::default();
+        let rows = build_omnibox_suggestions(&OmniboxQueryContext {
+            raw_input: "g",
+            search_engine: "duckduckgo",
+            tabs: &[],
+            bookmarks: &[],
+            history: &[],
+            ddg_suggestions: &[],
+            quick_links: &links,
+            show_search_suggestions: true,
+            filters: &filters,
+        });
+        assert_eq!(rows[0].section, OmniboxSection::Typed);
+        assert!(rows.len() >= 3);
+        assert_eq!(rows[1].section, OmniboxSection::QuickLinks);
     }
 }

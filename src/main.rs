@@ -10,6 +10,7 @@ mod history;
 mod history_page;
 mod memory;
 mod newtab;
+mod omnibox;
 mod settings_page;
 mod ui;
 mod updater;

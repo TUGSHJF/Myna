@@ -55,8 +55,9 @@ use crate::memory::{
     MAX_DISCARDS_PER_CYCLE, MEMORY_SAMPLE_INTERVAL, MEMORY_SAVER_CHECK_INTERVAL,
 };
 use crate::newtab::render_newtab_page;
+use crate::omnibox::{OmniboxFilter, OmniboxQueryContext, OmniboxTarget, OpenTabSummary};
 use crate::settings_page::{apply_settings_json, render_settings_page};
-use crate::ui::autocomplete::AutocompletePopup;
+use crate::ui::autocomplete::{AutocompleteAction, AutocompletePopup};
 use crate::ui::bookmarks_popup::{
     show_bookmarks_manager_dialog, BookmarksPopup, BookmarksPopupAction,
 };
@@ -194,7 +195,7 @@ impl App {
         };
         BrowserWebView::set_renderer_process_limit(renderer_limit);
         let ui = Ui::create(hwnd, theme_setting)?;
-        ui.tab_bar
+        ui.toolbar
             .set_memory_indicator(show_mem, None, limit_enabled, false);
         let autocomplete = AutocompletePopup::create(
             hwnd,
@@ -880,7 +881,7 @@ impl App {
     ) {
         self.memory_over_limit.set(over_limit);
         let label = snapshot.format_pill_label(over_limit);
-        let layout_changed = self.ui.borrow().tab_bar.set_memory_indicator(
+        let layout_changed = self.ui.borrow().toolbar.set_memory_indicator(
             show_mem,
             Some(&label),
             limit_enabled,
@@ -1055,7 +1056,7 @@ impl App {
         let (anchor, effective, dpi) = {
             let ui = self.ui.borrow();
             (
-                ui.tab_bar.memory_button_screen_rect(),
+                ui.toolbar.memory_button_screen_rect(),
                 ui.effective_theme(),
                 ui.dpi(),
             )
@@ -1228,6 +1229,10 @@ impl App {
     }
 
     pub fn on_address_changed(&self) {
+        self.refresh_omnibox(true);
+    }
+
+    fn refresh_omnibox(&self, schedule_ddg_fetch: bool) {
         let Some(ac) = &self.autocomplete else {
             return;
         };
@@ -1245,23 +1250,121 @@ impl App {
             ac.hide();
             return;
         }
-        let (links, search_engine) = {
+        let (links, search_engine, show_search, filters) = {
             let cfg = self.config.borrow();
-            (cfg.newtab_links.clone(), cfg.search_engine.clone())
+            (
+                cfg.newtab_links.clone(),
+                cfg.search_engine.clone(),
+                cfg.search_suggestions_enabled,
+                cfg.omnibox_filters.clone(),
+            )
         };
-        ac.update_suggestions(&raw, &links, &search_engine, anchor, effective, dpi);
+        let open_tabs: Vec<OpenTabSummary> = self
+            .tabs
+            .borrow()
+            .iter()
+            .map(|t| OpenTabSummary {
+                id: t.id,
+                title: t.title.clone(),
+                url: t.url.clone(),
+            })
+            .collect();
+        let bookmarks = self.bookmarks.borrow().clone();
+        let history = if self.is_private {
+            Vec::new()
+        } else {
+            let q = raw.trim();
+            if q.is_empty() {
+                Vec::new()
+            } else if let Some(conn) = self.history_conn.borrow().as_ref() {
+                query_history(conn, q, 25, 0)
+                    .map(|(rows, _)| rows)
+                    .unwrap_or_default()
+            } else if let Ok(conn) = open_history_db() {
+                query_history(&conn, q, 25, 0)
+                    .map(|(rows, _)| rows)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        let ddg = ac.cached_ddg_for(&raw);
+        let ctx = OmniboxQueryContext {
+            raw_input: &raw,
+            search_engine: &search_engine,
+            tabs: &open_tabs,
+            bookmarks: &bookmarks,
+            history: &history,
+            ddg_suggestions: &ddg,
+            quick_links: &links,
+            show_search_suggestions: show_search,
+            filters: &filters,
+        };
+        ac.update_omnibox(&ctx, schedule_ddg_fetch, anchor, effective, dpi);
     }
 
-    pub fn on_autocomplete_select(&self, idx: usize) {
-        let target = self
+    pub fn on_autocomplete_select(self: &Rc<Self>, idx: usize) {
+        let action = self
             .autocomplete
             .as_ref()
-            .and_then(|ac| ac.item_target(idx));
-        self.hide_autocomplete();
-        if let Some(url) = target {
-            let active_id = self.active_tab_id.get();
-            self.navigate_tab(active_id, &url);
-            self.focus_webview();
+            .and_then(|ac| ac.take_pending_action())
+            .unwrap_or(AutocompleteAction::ActivateRow(idx));
+        match action {
+            AutocompleteAction::ActivateRow(row_idx) => {
+                let target = self
+                    .autocomplete
+                    .as_ref()
+                    .and_then(|ac| ac.suggestion_at(row_idx))
+                    .map(|item| item.target);
+                self.hide_autocomplete();
+                match target {
+                    Some(OmniboxTarget::Navigate(url)) => {
+                        let active_id = self.active_tab_id.get();
+                        self.navigate_tab(active_id, &url);
+                        if !is_newtab_url(&url) {
+                            self.focus_webview();
+                        }
+                    }
+                    Some(OmniboxTarget::SwitchTab(tab_id)) => {
+                        self.switch_to_tab(tab_id);
+                    }
+                    None => {}
+                }
+            }
+            AutocompleteAction::DeleteHistory(history_id) => {
+                if let Some(conn) = self.history_conn.borrow().as_ref() {
+                    let _ = delete_history_item(conn, history_id);
+                } else if let Ok(conn) = open_history_db() {
+                    let _ = delete_history_item(&conn, history_id);
+                }
+                self.refresh_omnibox(false);
+            }
+            AutocompleteAction::ToggleFilter(filter) => {
+                {
+                    let mut cfg = self.config.borrow_mut();
+                    match filter {
+                        OmniboxFilter::History => {
+                            cfg.omnibox_filters.history = !cfg.omnibox_filters.history;
+                        }
+                        OmniboxFilter::Bookmarks => {
+                            cfg.omnibox_filters.bookmarks = !cfg.omnibox_filters.bookmarks;
+                        }
+                        OmniboxFilter::Tabs => {
+                            cfg.omnibox_filters.tabs = !cfg.omnibox_filters.tabs;
+                        }
+                    }
+                    let _ = cfg.save();
+                }
+                self.refresh_omnibox(false);
+            }
+            AutocompleteAction::OpenSearchSettings => {
+                self.hide_autocomplete();
+                *self.settings_section.borrow_mut() = "search".to_string();
+                let _ = self.new_tab(SETTINGS_URL);
+            }
+            AutocompleteAction::RefreshDdg => {
+                self.refresh_omnibox(false);
+            }
         }
     }
 
@@ -1717,7 +1820,7 @@ impl App {
                     );
                     let label = snapshot.format_pill_label(over_limit);
                     self.memory_over_limit.set(over_limit);
-                    let layout_changed = self.ui.borrow().tab_bar.set_memory_indicator(
+                    let layout_changed = self.ui.borrow().toolbar.set_memory_indicator(
                         show_mem,
                         Some(&label),
                         limit_cfg.enabled,

@@ -85,6 +85,7 @@ struct ButtonItem {
 enum ToolbarHit {
     Fixed(usize),
     Pinned(usize),
+    Memory,
     Star,
 }
 
@@ -111,6 +112,11 @@ struct ToolbarState {
     nav_island_rect: [f32; 4],
     pill_rect: [f32; 4],
     actions_island_rect: [f32; 4],
+    memory_rect: [f32; 4],
+    show_memory_indicator: bool,
+    memory_limit_enabled: bool,
+    memory_over_limit: bool,
+    memory_label: String,
     lock_pos: [f32; 3],
     star_rect: [f32; 4],
     is_bookmarked: bool,
@@ -125,6 +131,7 @@ struct ToolbarState {
     r_pressed: Option<usize>,
     hover_alpha: [f32; BUTTON_COUNT],
     pinned_hover_alpha: [f32; MAX_PINNED_SLOTS],
+    memory_hover_alpha: f32,
     tracking_mouse: bool,
     suppress_edit_change: bool,
     nav_state: NavigationState,
@@ -205,6 +212,11 @@ impl ToolbarState {
             nav_island_rect: [0.0; 4],
             pill_rect: [0.0; 4],
             actions_island_rect: [0.0; 4],
+            memory_rect: [0.0; 4],
+            show_memory_indicator: true,
+            memory_limit_enabled: false,
+            memory_over_limit: false,
+            memory_label: "Myna · -- MB".to_string(),
             lock_pos: [0.0; 3],
             star_rect: [0.0; 4],
             is_bookmarked: false,
@@ -219,6 +231,7 @@ impl ToolbarState {
             r_pressed: None,
             hover_alpha: [0.0; BUTTON_COUNT],
             pinned_hover_alpha: [0.0; MAX_PINNED_SLOTS],
+            memory_hover_alpha: 0.0,
             tracking_mouse: false,
             suppress_edit_change: false,
             nav_state: NavigationState::default(),
@@ -346,16 +359,40 @@ impl ToolbarState {
             bx += btn_size + nav_gap;
         }
 
-        // Right actions island: [Puzzle] [pinned...] [☰].
+        // Right actions island: [Memory?] [Puzzle] [pinned...] [☰].
         let act_pad_x = scale(6, dpi);
         let act_gap = scale(6, dpi);
+        let mem_h = scale(28, dpi);
+        let mem_w = if self.show_memory_indicator {
+            if self.memory_limit_enabled || self.memory_over_limit {
+                scale(132, dpi)
+            } else {
+                scale(112, dpi)
+            }
+        } else {
+            0
+        };
+        let mem_extra = if self.show_memory_indicator {
+            mem_w + act_gap
+        } else {
+            0
+        };
         let total_act_buttons = 2 + self.pinned_slots.len() as i32;
-        let act_w =
-            act_pad_x * 2 + btn_size * total_act_buttons + act_gap * (total_act_buttons - 1);
+        let act_w = act_pad_x * 2
+            + mem_extra
+            + btn_size * total_act_buttons
+            + act_gap * (total_act_buttons - 1);
         let min_pill_w = scale(200, dpi);
         let act_x = (client_width - pad_x - act_w).max(nav_x + nav_w + island_gap * 2 + min_pill_w);
         self.actions_island_rect = [act_x as f32, pad_top as f32, act_w as f32, island_h as f32];
         let mut ax = act_x + act_pad_x;
+        if self.show_memory_indicator {
+            let mem_y = pad_top + (island_h - mem_h) / 2;
+            self.memory_rect = [ax as f32, mem_y as f32, mem_w as f32, mem_h as f32];
+            ax += mem_w + act_gap;
+        } else {
+            self.memory_rect = [0.0; 4];
+        }
         self.buttons[IDX_EXTENSIONS].rect =
             [ax as f32, btn_y as f32, btn_size as f32, btn_size as f32];
         ax += btn_size + act_gap;
@@ -366,14 +403,9 @@ impl ToolbarState {
         self.buttons[IDX_MENU].rect = [ax as f32, btn_y as f32, btn_size as f32, btn_size as f32];
         self.sync_tooltip_rect();
 
-        // Center address island: cap at ~60% client width ([380px, 720px] @ 96 DPI), centered between islands.
-        let avail_x = nav_x + nav_w + island_gap;
-        let avail_w = (act_x - island_gap - avail_x).max(min_pill_w);
-        let min_cap = scale(380, dpi);
-        let max_cap = scale(720, dpi);
-        let desired_cap = ((client_width as f32 * 0.60).round() as i32).clamp(min_cap, max_cap);
-        let pill_w = avail_w.min(desired_cap);
-        let pill_x = avail_x + (avail_w - pill_w) / 2;
+        // Center address island: stretch cleanly between nav and actions islands (D.3 layout).
+        let pill_x = nav_x + nav_w + island_gap;
+        let pill_w = (act_x - island_gap - pill_x).max(min_pill_w);
         self.pill_rect = [
             pill_x as f32,
             pad_top as f32,
@@ -531,6 +563,12 @@ impl ToolbarState {
         if sw > 0.0 && x >= sx && x <= sx + sw && y >= sy && y <= sy + sh {
             return Some(ToolbarHit::Star);
         }
+        if self.show_memory_indicator {
+            let [mx, my, mw, mh] = self.memory_rect;
+            if mw > 0.0 && x >= mx && x <= mx + mw && y >= my && y <= my + mh {
+                return Some(ToolbarHit::Memory);
+            }
+        }
         for (i, btn) in self.buttons.iter().enumerate() {
             if !btn.enabled {
                 continue;
@@ -606,6 +644,20 @@ impl ToolbarState {
                 self.pinned_hover_alpha[i] = (current - HOVER_STEP).max(0.0);
                 animating = true;
             }
+        }
+        let mem_target = if self.show_memory_indicator && self.hovered == Some(ToolbarHit::Memory) {
+            1.0
+        } else {
+            0.0
+        };
+        if (self.memory_hover_alpha - mem_target).abs() <= HOVER_STEP {
+            self.memory_hover_alpha = mem_target;
+        } else if self.memory_hover_alpha < mem_target {
+            self.memory_hover_alpha = (self.memory_hover_alpha + HOVER_STEP).min(1.0);
+            animating = true;
+        } else {
+            self.memory_hover_alpha = (self.memory_hover_alpha - HOVER_STEP).max(0.0);
+            animating = true;
         }
         let star_target = if self.hovered == Some(ToolbarHit::Star) {
             1.0
@@ -688,6 +740,66 @@ impl ToolbarState {
             canvas.rounded_rect_fill(island, island_radius, &[palette.pill_bg]);
             canvas.rounded_rect_stroke(island, island_radius, palette.pill_border, 1.0 * dpi_scale);
             draw_island_depth(&canvas, island, island_radius, palette);
+        }
+
+        if self.show_memory_indicator && self.memory_rect[2] > 0.0 {
+            let [mx, my, mw, mh] = self.memory_rect;
+            let radius = mh * 0.5;
+            let is_pressed = self.pressed == Some(ToolbarHit::Memory);
+            let alpha = self.memory_hover_alpha;
+            let pill_gradient = if self.memory_over_limit {
+                &palette.warn_gradient
+            } else {
+                &palette.accent_gradient
+            };
+            canvas.rounded_rect_fill(self.memory_rect, radius, pill_gradient);
+            if is_pressed {
+                canvas.rounded_rect_fill(self.memory_rect, radius, &[palette.btn_pressed]);
+            } else if alpha > 0.01 {
+                canvas.rounded_rect_fill(
+                    self.memory_rect,
+                    radius,
+                    &[scale_alpha(0x36FF_FFFF, alpha)],
+                );
+                canvas.rounded_rect_stroke(
+                    [mx + 1.0, my + 1.0, mw - 2.0, mh - 2.0],
+                    radius - 1.0,
+                    scale_alpha(palette.hover_glow, alpha),
+                    1.25 * dpi_scale,
+                );
+            }
+            let pad_x = 8.0 * dpi_scale;
+            let gsize = 13.0 * dpi_scale;
+            let gy = my + (mh - gsize) * 0.5;
+            canvas.draw_glyph(
+                Glyph::Activity,
+                mx + pad_x,
+                gy,
+                gsize,
+                palette.icon_on_accent,
+            );
+            let mut text_x = mx + pad_x + gsize + 5.0 * dpi_scale;
+            if self.memory_limit_enabled {
+                let lsize = 11.0 * dpi_scale;
+                let ly = my + (mh - lsize) * 0.5;
+                canvas.draw_glyph(
+                    Glyph::Shield,
+                    text_x,
+                    ly,
+                    lsize,
+                    scale_alpha(palette.icon_on_accent, 0.90),
+                );
+                text_x += lsize + 4.0 * dpi_scale;
+            }
+            let text_w = (mx + mw - pad_x - text_x).max(0.0);
+            canvas.draw_text_styled(
+                &self.memory_label,
+                [text_x, my, text_w, mh],
+                10.0 * dpi_scale,
+                palette.icon_on_accent,
+                true,
+                false,
+            );
         }
 
         // Draw nav buttons (inside nav island) and fixed accent buttons (inside actions island).
@@ -824,17 +936,7 @@ impl ToolbarState {
         };
         canvas.rounded_rect_fill(self.pill_rect, island_radius, &[palette.address_bg]);
         canvas.rounded_rect_stroke(self.pill_rect, island_radius, border_color, border_width);
-        let inset = island_radius.min(pw * 0.4);
-        if pw > inset * 2.0 {
-            canvas.draw_line(
-                px + inset,
-                py + 1.25,
-                px + pw - inset,
-                py + 1.25,
-                palette.address_inner_shadow,
-                1.0,
-            );
-        }
+        draw_island_depth(&canvas, self.pill_rect, island_radius, palette);
 
         let [lx, ly, lsize] = self.lock_pos;
         let lock_color = if focused {
@@ -1109,6 +1211,11 @@ impl Toolbar {
         self.rect_to_screen(self.state.borrow().buttons[IDX_MENU].rect)
     }
 
+    /// Returns the screen rectangle of the Memory indicator pill.
+    pub fn memory_button_screen_rect(&self) -> RECT {
+        self.rect_to_screen(self.state.borrow().memory_rect)
+    }
+
     /// Updates bookmark star button state and tooltip ("Add bookmark" / "Remove bookmark").
     pub fn set_bookmarked(&self, bookmarked: bool) {
         {
@@ -1122,6 +1229,41 @@ impl Toolbar {
             s.sync_star_tooltip_rect();
         }
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+
+    /// Updates memory indicator visibility, label, and memory-limit warning state.
+    /// Returns true if toolbar width allocation changed and needs re-layout.
+    pub fn set_memory_indicator(
+        &self,
+        visible: bool,
+        label: Option<&str>,
+        limit_enabled: bool,
+        over_limit: bool,
+    ) -> bool {
+        let layout_changed = {
+            let mut s = self.state.borrow_mut();
+            let old_wide = s.memory_limit_enabled || s.memory_over_limit;
+            let new_wide = limit_enabled || over_limit;
+            let changed = s.show_memory_indicator != visible || (visible && old_wide != new_wide);
+            s.show_memory_indicator = visible;
+            s.memory_limit_enabled = limit_enabled;
+            s.memory_over_limit = over_limit;
+            if let Some(text) = label {
+                s.memory_label = text.to_string();
+            }
+            if !visible {
+                if s.hovered == Some(ToolbarHit::Memory) {
+                    s.hovered = None;
+                }
+                if s.pressed == Some(ToolbarHit::Memory) {
+                    s.pressed = None;
+                }
+                s.memory_hover_alpha = 0.0;
+            }
+            changed
+        };
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        layout_changed
     }
 
     /// Returns the screen rectangle of the Puzzle Extensions button.
@@ -1423,6 +1565,9 @@ unsafe extern "system" fn toolbar_wnd_proc(
                         {
                             Some((s.main_hwnd, s.pinned_slots[idx].cmd_id))
                         }
+                        (Some(ToolbarHit::Memory), Some(ToolbarHit::Memory)) => {
+                            Some((s.main_hwnd, ID_BTN_MEMORY))
+                        }
                         (Some(ToolbarHit::Star), Some(ToolbarHit::Star)) => {
                             Some((s.main_hwnd, ID_BTN_BOOKMARK))
                         }
@@ -1629,9 +1774,10 @@ mod tests {
 
         assert!(addr_start - nav_end >= 10.0);
         assert!(act_start - addr_end >= 10.0);
-        assert!(state.pill_rect[2] <= 720.0);
         assert_eq!(state.star_rect[2], 30.0);
-        assert_eq!(state.actions_island_rect[2], 86.0);
+        assert!(
+            state.buttons[IDX_EXTENSIONS].rect[0] > state.memory_rect[0] + state.memory_rect[2]
+        );
 
         for btn in state.buttons {
             assert_eq!(btn.rect[2], 34.0);
@@ -1718,7 +1864,7 @@ mod tests {
     }
 
     #[test]
-    fn address_pill_caps_at_sixty_percent_and_centers_between_islands() {
+    fn address_bar_stretches_between_islands_and_memory_pill_toggles_actions_width() {
         let mut state = ToolbarState::new(
             HWND::default(),
             HWND::default(),
@@ -1727,17 +1873,25 @@ mod tests {
             EffectiveTheme::Light,
         );
         state.update_layout(1200, 96);
-        assert_eq!(state.pill_rect[2], 720.0);
-        let nav_right = state.nav_island_rect[0] + state.nav_island_rect[2];
-        let act_left = state.actions_island_rect[0];
-        let left_gap = state.pill_rect[0] - nav_right;
-        let right_gap = act_left - (state.pill_rect[0] + state.pill_rect[2]);
-        assert!((left_gap - right_gap).abs() <= 1.0);
+        let nav_end = state.nav_island_rect[0] + state.nav_island_rect[2];
+        let act_start = state.actions_island_rect[0];
+        assert_eq!(state.pill_rect[0], nav_end + 12.0);
+        assert_eq!(state.pill_rect[0] + state.pill_rect[2], act_start - 12.0);
+        let shown_w = state.actions_island_rect[2];
+        assert_eq!(state.memory_rect[3], 28.0);
+        assert!(state.memory_rect[2] > 0.0);
 
-        state.update_layout(900, 96);
-        assert_eq!(state.pill_rect[2], 540.0);
+        state.show_memory_indicator = false;
+        state.update_layout(1200, 96);
+        let hidden_w = state.actions_island_rect[2];
+        assert_eq!(state.memory_rect[2], 0.0);
+        assert!(shown_w > hidden_w);
+        assert!(state.pill_rect[2] > 800.0);
 
-        state.update_layout(1600, 96);
-        assert_eq!(state.pill_rect[2], 720.0);
+        state.show_memory_indicator = true;
+        state.memory_limit_enabled = true;
+        state.memory_over_limit = true;
+        state.update_layout(1200, 96);
+        assert!(state.actions_island_rect[2] > shown_w);
     }
 }

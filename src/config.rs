@@ -33,6 +33,35 @@ pub fn default_history_auto_delete() -> String {
     "never".to_string()
 }
 
+pub fn default_omnibox_filter_enabled() -> bool {
+    true
+}
+
+pub fn default_search_suggestions_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OmniboxFiltersConfig {
+    #[serde(default = "default_omnibox_filter_enabled")]
+    pub history: bool,
+    #[serde(default = "default_omnibox_filter_enabled")]
+    pub bookmarks: bool,
+    #[serde(default = "default_omnibox_filter_enabled")]
+    pub tabs: bool,
+}
+
+impl Default for OmniboxFiltersConfig {
+    fn default() -> Self {
+        Self {
+            history: true,
+            bookmarks: true,
+            tabs: true,
+        }
+    }
+}
+
 /// Normalizes persisted history auto-delete policies to one of `never`, `30d`, `90d`, `1y`.
 pub fn normalize_history_auto_delete(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -278,6 +307,10 @@ pub struct Config {
     pub download: DownloadConfig,
     #[serde(default)]
     pub history: HistoryConfig,
+    #[serde(default = "default_search_suggestions_enabled")]
+    pub search_suggestions_enabled: bool,
+    #[serde(default)]
+    pub omnibox_filters: OmniboxFiltersConfig,
     #[serde(default = "default_newtab_links")]
     pub newtab_links: Vec<QuickLink>,
     pub phase2: Phase2Config,
@@ -296,6 +329,8 @@ impl Default for Config {
             memory_limit: MemoryLimitConfig::default(),
             download: DownloadConfig::default(),
             history: HistoryConfig::default(),
+            search_suggestions_enabled: default_search_suggestions_enabled(),
+            omnibox_filters: OmniboxFiltersConfig::default(),
             newtab_links: default_newtab_links(),
             phase2: Phase2Config::default(),
         }
@@ -400,6 +435,10 @@ mod tests {
         assert!(cfg.download.auto_hide_bar);
         assert!(cfg.history.record);
         assert_eq!(cfg.history.auto_delete, "never");
+        assert!(cfg.search_suggestions_enabled);
+        assert!(cfg.omnibox_filters.history);
+        assert!(cfg.omnibox_filters.bookmarks);
+        assert!(cfg.omnibox_filters.tabs);
         assert_eq!(cfg.newtab_links.len(), 6);
         assert!(cfg.phase2.adblock);
         assert!(!cfg.phase2.doh);
@@ -430,6 +469,10 @@ mod tests {
         assert_eq!(value["download"]["auto_hide_bar"], true);
         assert_eq!(value["history"]["record"], true);
         assert_eq!(value["history"]["auto_delete"], "never");
+        assert_eq!(value["search_suggestions_enabled"], true);
+        assert_eq!(value["omnibox_filters"]["history"], true);
+        assert_eq!(value["omnibox_filters"]["bookmarks"], true);
+        assert_eq!(value["omnibox_filters"]["tabs"], true);
         assert_eq!(value["newtab_links"].as_array().map(|a| a.len()), Some(6));
         assert_eq!(value["phase2"]["adblock"], false);
         assert_eq!(value["phase2"]["doh"], false);
