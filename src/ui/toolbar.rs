@@ -1644,6 +1644,10 @@ thread_local! {
     static SUPPRESS_TRIPLE_UP: Cell<usize> = const { Cell::new(0) };
 }
 
+fn should_select_all_on_click(was_focused: bool, is_triple_click: bool) -> bool {
+    !was_focused || is_triple_click
+}
+
 unsafe extern "system" fn address_edit_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -1707,10 +1711,15 @@ unsafe extern "system" fn address_edit_subclass_proc(
                 let dy_max = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) }.max(4);
                 dt >= 0 && dt <= max_dt && (x - px).abs() <= dx_max && (y - py).abs() <= dy_max
             });
-            if is_triple {
-                LAST_DBLCLICK.with(|cell| cell.set(None));
+            let was_focused = unsafe { GetFocus() } == hwnd;
+            if should_select_all_on_click(was_focused, is_triple) {
+                if is_triple {
+                    LAST_DBLCLICK.with(|cell| cell.set(None));
+                }
                 SUPPRESS_TRIPLE_UP.with(|cell| cell.set(hwnd_key));
-                let _ = unsafe { SetFocus(Some(hwnd)) };
+                if !was_focused {
+                    let _ = unsafe { SetFocus(Some(hwnd)) };
+                }
                 unsafe {
                     SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1isize)));
                 }
@@ -1730,7 +1739,15 @@ unsafe extern "system" fn address_edit_subclass_proc(
                 return LRESULT(0);
             }
         }
-        WM_SETFOCUS | WM_KILLFOCUS => {
+        WM_SETFOCUS => {
+            unsafe {
+                SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1isize)));
+            }
+            if let Ok(toolbar_hwnd) = unsafe { GetParent(hwnd) } {
+                let _ = unsafe { InvalidateRect(Some(toolbar_hwnd), None, false) };
+            }
+        }
+        WM_KILLFOCUS => {
             if let Ok(toolbar_hwnd) = unsafe { GetParent(hwnd) } {
                 let _ = unsafe { InvalidateRect(Some(toolbar_hwnd), None, false) };
             }
@@ -1893,5 +1910,12 @@ mod tests {
         state.memory_over_limit = true;
         state.update_layout(1200, 96);
         assert!(state.actions_island_rect[2] > shown_w);
+    }
+
+    #[test]
+    fn selects_all_only_on_unfocused_click_or_triple_click() {
+        assert!(should_select_all_on_click(false, false));
+        assert!(!should_select_all_on_click(true, false));
+        assert!(should_select_all_on_click(true, true));
     }
 }
