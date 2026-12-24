@@ -41,6 +41,7 @@ pub struct CandyPalette {
     pub tab_inactive: u32,
     pub tab_inactive_border: u32,
     pub tab_hover: u32,
+    pub top_match_bg: u32,
     #[allow(dead_code)]
     pub tab_close_hover: u32,
     pub text_muted: u32,
@@ -87,6 +88,7 @@ pub const LIGHT_PALETTE: CandyPalette = CandyPalette {
     tab_inactive: 0x52FF_FFFF,
     tab_inactive_border: 0x4DFF_B3D1,
     tab_hover: 0x99FF_FFFF,
+    top_match_bg: 0xCCF2_E5FF,
     tab_close_hover: 0x33FF_4DA6,
     text_muted: 0xFF6B_4C7A,
     scrollbar_thumb: 0xFFFF_B3D1,
@@ -130,6 +132,7 @@ pub const DARK_PALETTE: CandyPalette = CandyPalette {
     tab_inactive: 0x08FF_FFFF,
     tab_inactive_border: 0x4D5C_3A6E,
     tab_hover: 0x14FF_FFFF,
+    top_match_bg: 0xFF38_224A,
     tab_close_hover: 0x33FF_4DA6,
     text_muted: 0xFFC9_B3E0,
     scrollbar_thumb: 0xFF5C_3A6E,

@@ -13,12 +13,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    EM_SETCUEBANNER, EM_SETSEL, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTF_TRANSPARENT, TTM_ADDTOOLW,
-    TTM_DELTOOLW, TTM_NEWTOOLRECTW, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE,
+    EM_GETSEL, EM_SETCUEBANNER, EM_SETSEL, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTF_TRANSPARENT,
+    TTM_ADDTOOLW, TTM_DELTOOLW, TTM_NEWTOOLRECTW, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE,
+    VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -33,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::extensions::{deduplicate_extensions, resolve_extension_icon_path, ExtensionEntry};
+use crate::omnibox::inline_completion_suffix;
 use crate::ui::draw::{CachedBitmap, Glyph, GraphicsCanvas};
 use crate::ui::theme::EffectiveTheme;
 use crate::ui::theme_palette::{argb_to_colorref, lerp_argb, palette_for, scale_alpha};
@@ -61,6 +63,7 @@ pub const WM_APP_FOCUS_ADDRESS: u32 = WM_APP + 2;
 pub const WM_APP_ADDRESS_CHANGED: u32 = WM_APP + 3;
 
 const ADDRESS_SUBCLASS_ID: usize = 1;
+const INLINE_COMPLETION_SUBCLASS_ID: usize = 3;
 const ES_AUTOHSCROLL_STYLE: u32 = 0x0080;
 const TIMER_HOVER_ANIM: usize = 1;
 const HOVER_FRAME_MS: u32 = 16;
@@ -99,6 +102,14 @@ struct PinnedSlot {
     tooltip: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InlineCompletionState {
+    typed: String,
+    full: String,
+    prefix_utf16: u32,
+    full_utf16: u32,
+}
+
 struct ToolbarState {
     main_hwnd: HWND,
     toolbar_hwnd: HWND,
@@ -134,6 +145,8 @@ struct ToolbarState {
     memory_hover_alpha: f32,
     tracking_mouse: bool,
     suppress_edit_change: bool,
+    inline_completion: Option<InlineCompletionState>,
+    suppress_next_completion: bool,
     nav_state: NavigationState,
 }
 
@@ -234,6 +247,8 @@ impl ToolbarState {
             memory_hover_alpha: 0.0,
             tracking_mouse: false,
             suppress_edit_change: false,
+            inline_completion: None,
+            suppress_next_completion: false,
             nav_state: NavigationState::default(),
         }
     }
@@ -1149,12 +1164,151 @@ impl Toolbar {
         if !force && unsafe { GetFocus() } == self.address_bar {
             return;
         }
-        self.state.borrow_mut().suppress_edit_change = true;
+        {
+            let mut s = self.state.borrow_mut();
+            s.inline_completion = None;
+            s.suppress_next_completion = false;
+            s.suppress_edit_change = true;
+        }
         set_window_text(self.address_bar, url);
         self.state.borrow_mut().suppress_edit_change = false;
     }
 
+    /// Installs the inline-completion subclass above the autocomplete subclass so
+    /// Right/End, Escape, Backspace, and Delete coordinate cleanly with the dropdown.
+    pub fn install_inline_completion_subclass(&self) {
+        let _ = unsafe {
+            SetWindowSubclass(
+                self.address_bar,
+                Some(inline_completion_subclass_proc),
+                INLINE_COMPLETION_SUBCLASS_ID,
+                self.hwnd.0 as usize,
+            )
+        };
+    }
+
+    /// Returns the user-typed prefix if inline completion is currently active and matches
+    /// the EDIT's selection, or the full EDIT text otherwise.
+    pub fn typed_address_text(&self) -> String {
+        let current = self.address_text();
+        let active = self.state.borrow().inline_completion.clone();
+        if let Some(comp) = active {
+            let (sel_start, sel_end) = edit_get_sel(self.address_bar);
+            if current == comp.full && sel_start == comp.prefix_utf16 && sel_end == comp.full_utf16
+            {
+                return comp.typed;
+            }
+            self.state.borrow_mut().inline_completion = None;
+        }
+        current
+    }
+
+    /// Synchronizes Chrome-style inline completion in the address bar EDIT with `top_match_title`.
+    pub fn sync_inline_completion(&self, top_match_title: Option<&str>, allow_apply: bool) {
+        if unsafe { GetFocus() } != self.address_bar {
+            let mut s = self.state.borrow_mut();
+            s.inline_completion = None;
+            s.suppress_next_completion = false;
+            return;
+        }
+
+        let current = self.address_text();
+        let (was_active, suppressed) = {
+            let s = self.state.borrow();
+            (s.inline_completion.clone(), s.suppress_next_completion)
+        };
+
+        if suppressed {
+            return;
+        }
+
+        // Determine the typed prefix and verify the caret/selection allows updating completion.
+        let typed = if let Some(comp) = &was_active {
+            let (sel_start, sel_end) = edit_get_sel(self.address_bar);
+            if current == comp.full && sel_start == comp.prefix_utf16 && sel_end == comp.full_utf16
+            {
+                comp.typed.clone()
+            } else {
+                self.state.borrow_mut().inline_completion = None;
+                return;
+            }
+        } else {
+            if !allow_apply {
+                return;
+            }
+            let current_u16 = utf16_len(&current);
+            let (sel_start, sel_end) = edit_get_sel(self.address_bar);
+            if sel_start != current_u16 || sel_end != current_u16 {
+                return;
+            }
+            current.clone()
+        };
+
+        let next_comp = top_match_title.and_then(|match_title| {
+            let suffix = inline_completion_suffix(&typed, match_title)?;
+            let full = format!("{typed}{suffix}");
+            let prefix_utf16 = utf16_len(&typed);
+            let full_utf16 = utf16_len(&full);
+            Some(InlineCompletionState {
+                typed,
+                full,
+                prefix_utf16,
+                full_utf16,
+            })
+        });
+
+        match next_comp {
+            Some(comp) => {
+                if current == comp.full
+                    && edit_get_sel(self.address_bar) == (comp.prefix_utf16, comp.full_utf16)
+                {
+                    self.state.borrow_mut().inline_completion = Some(comp);
+                    return;
+                }
+                {
+                    let mut s = self.state.borrow_mut();
+                    s.suppress_edit_change = true;
+                    s.inline_completion = Some(comp.clone());
+                }
+                set_window_text(self.address_bar, &comp.full);
+                unsafe {
+                    SendMessageW(
+                        self.address_bar,
+                        EM_SETSEL,
+                        Some(WPARAM(comp.prefix_utf16 as usize)),
+                        Some(LPARAM(comp.full_utf16 as isize)),
+                    );
+                }
+                self.state.borrow_mut().suppress_edit_change = false;
+            }
+            None => {
+                if let Some(comp) = was_active {
+                    {
+                        let mut s = self.state.borrow_mut();
+                        s.suppress_edit_change = true;
+                        s.inline_completion = None;
+                    }
+                    set_window_text(self.address_bar, &comp.typed);
+                    unsafe {
+                        SendMessageW(
+                            self.address_bar,
+                            EM_SETSEL,
+                            Some(WPARAM(comp.prefix_utf16 as usize)),
+                            Some(LPARAM(comp.prefix_utf16 as isize)),
+                        );
+                    }
+                    self.state.borrow_mut().suppress_edit_change = false;
+                }
+            }
+        }
+    }
+
     pub fn focus_address_bar(&self) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.inline_completion = None;
+            s.suppress_next_completion = false;
+        }
         let _ = unsafe { SetFocus(Some(self.address_bar)) };
         unsafe {
             SendMessageW(
@@ -1173,6 +1327,11 @@ impl Toolbar {
         let has_focus = unsafe { GetFocus() } == self.address_bar;
         if only_if_unfocused && has_focus {
             return;
+        }
+        {
+            let mut s = self.state.borrow_mut();
+            s.inline_completion = None;
+            s.suppress_next_completion = false;
         }
         if !has_focus {
             let _ = unsafe { SetFocus(Some(self.address_bar)) };
@@ -1646,6 +1805,152 @@ thread_local! {
 
 fn should_select_all_on_click(was_focused: bool, is_triple_click: bool) -> bool {
     !was_focused || is_triple_click
+}
+
+fn utf16_len(text: &str) -> u32 {
+    text.encode_utf16().count() as u32
+}
+
+fn edit_get_sel(hwnd: HWND) -> (u32, u32) {
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    unsafe {
+        SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            Some(WPARAM(&mut start as *mut u32 as usize)),
+            Some(LPARAM(&mut end as *mut u32 as isize)),
+        );
+    }
+    (start, end)
+}
+
+unsafe extern "system" fn inline_completion_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    dw_ref_data: usize,
+) -> LRESULT {
+    let toolbar_hwnd = HWND(dw_ref_data as *mut core::ffi::c_void);
+
+    match msg {
+        WM_CHAR => {
+            if wparam.0 >= 0x20 {
+                if let Some(state) = get_state(toolbar_hwnd) {
+                    state.borrow_mut().suppress_next_completion = false;
+                }
+            }
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0;
+            if vk == usize::from(VK_RIGHT.0) || vk == usize::from(VK_END.0) {
+                if let Some(state) = get_state(toolbar_hwnd) {
+                    let active = {
+                        let s = state.borrow();
+                        s.inline_completion.clone()
+                    };
+                    if let Some(comp) = active {
+                        let current = get_window_text(hwnd);
+                        let (sel_start, sel_end) = edit_get_sel(hwnd);
+                        if current == comp.full
+                            && sel_start == comp.prefix_utf16
+                            && sel_end == comp.full_utf16
+                        {
+                            {
+                                let mut s = state.borrow_mut();
+                                s.inline_completion = None;
+                                s.suppress_next_completion = false;
+                            }
+                            unsafe {
+                                SendMessageW(
+                                    hwnd,
+                                    EM_SETSEL,
+                                    Some(WPARAM(comp.full_utf16 as usize)),
+                                    Some(LPARAM(comp.full_utf16 as isize)),
+                                );
+                            }
+                            return LRESULT(0);
+                        }
+                        state.borrow_mut().inline_completion = None;
+                    }
+                }
+            } else if vk == usize::from(VK_ESCAPE.0) {
+                if let Some(state) = get_state(toolbar_hwnd) {
+                    let active = state.borrow_mut().inline_completion.take();
+                    if let Some(comp) = active {
+                        let current = get_window_text(hwnd);
+                        if current == comp.full {
+                            state.borrow_mut().suppress_edit_change = true;
+                            set_window_text(hwnd, &comp.typed);
+                            unsafe {
+                                SendMessageW(
+                                    hwnd,
+                                    EM_SETSEL,
+                                    Some(WPARAM(comp.prefix_utf16 as usize)),
+                                    Some(LPARAM(comp.prefix_utf16 as isize)),
+                                );
+                            }
+                            let mut s = state.borrow_mut();
+                            s.suppress_edit_change = false;
+                            s.suppress_next_completion = true;
+                        }
+                    }
+                }
+            } else if vk == usize::from(VK_BACK.0) || vk == usize::from(VK_DELETE.0) {
+                if let Some(state) = get_state(toolbar_hwnd) {
+                    let active = state.borrow_mut().inline_completion.take();
+                    if let Some(comp) = active {
+                        let current = get_window_text(hwnd);
+                        let (sel_start, sel_end) = edit_get_sel(hwnd);
+                        if current == comp.full
+                            && sel_start == comp.prefix_utf16
+                            && sel_end == comp.full_utf16
+                        {
+                            state.borrow_mut().suppress_edit_change = true;
+                            set_window_text(hwnd, &comp.typed);
+                            unsafe {
+                                SendMessageW(
+                                    hwnd,
+                                    EM_SETSEL,
+                                    Some(WPARAM(comp.prefix_utf16 as usize)),
+                                    Some(LPARAM(comp.prefix_utf16 as isize)),
+                                );
+                            }
+                            let mut s = state.borrow_mut();
+                            s.suppress_edit_change = false;
+                            s.suppress_next_completion = vk == usize::from(VK_DELETE.0);
+                        }
+                    } else if vk == usize::from(VK_DELETE.0) {
+                        state.borrow_mut().suppress_next_completion = true;
+                    }
+                }
+            }
+        }
+        WM_LBUTTONDOWN | WM_SETFOCUS => {
+            if let Some(state) = get_state(toolbar_hwnd) {
+                let mut s = state.borrow_mut();
+                s.inline_completion = None;
+                s.suppress_next_completion = false;
+            }
+        }
+        WM_KILLFOCUS => {
+            if let Some(state) = get_state(toolbar_hwnd) {
+                let mut s = state.borrow_mut();
+                s.inline_completion = None;
+                s.suppress_next_completion = false;
+            }
+        }
+        WM_NCDESTROY => {
+            let _ = unsafe {
+                RemoveWindowSubclass(hwnd, Some(inline_completion_subclass_proc), uid_subclass)
+            };
+        }
+        _ => {}
+    }
+
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 unsafe extern "system" fn address_edit_subclass_proc(

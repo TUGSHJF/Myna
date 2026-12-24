@@ -37,6 +37,7 @@ pub enum OmniboxFilter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OmniboxSection {
+    TopMatch,
     Typed,
     Tabs,
     Bookmarks,
@@ -48,7 +49,7 @@ pub enum OmniboxSection {
 impl OmniboxSection {
     pub fn header_label(self) -> Option<&'static str> {
         match self {
-            Self::Typed => None,
+            Self::TopMatch | Self::Typed => None,
             Self::Tabs => Some("Tabs"),
             Self::Bookmarks => Some("Bookmarks"),
             Self::History => Some("History"),
@@ -110,6 +111,7 @@ pub fn should_show_omnibox(raw_input: &str) -> bool {
 }
 
 /// Builds ranked omnibox suggestions in priority order:
+/// 0) Optional Top Match (when History/Bookmarks/QuickLinks strongly match),
 /// 1) What you typed, 2) Tabs, 3) Bookmarks, 4) History,
 /// 5) DuckDuckGo Search suggestions, 6) Quick links fallback.
 pub fn build_omnibox_suggestions(ctx: &OmniboxQueryContext<'_>) -> Vec<OmniboxSuggestion> {
@@ -121,7 +123,12 @@ pub fn build_omnibox_suggestions(ctx: &OmniboxQueryContext<'_>) -> Vec<OmniboxSu
     let query_lower = trimmed.to_ascii_lowercase();
     let mut out = Vec::new();
 
-    // 1) "What you typed" row (always first)
+    // 0) Optional "Top Match" row (highlighted at index 0 when strong match exists)
+    if let Some(top_match) = compute_top_match(ctx, &query_lower) {
+        out.push(top_match);
+    }
+
+    // 1) "What you typed" row
     let resolved = resolve_navigation_target(trimmed, ctx.search_engine)
         .unwrap_or_else(|| build_search_url(trimmed, ctx.search_engine));
     let search_fallback_url = build_search_url(trimmed, ctx.search_engine);
@@ -296,6 +303,191 @@ pub fn build_omnibox_suggestions(ctx: &OmniboxQueryContext<'_>) -> Vec<OmniboxSu
     }
 
     out
+}
+
+/// Built-in popular domains considered exclusively as Top Match fallbacks
+/// (never injected into the Quick Links section or New Tab tiles).
+const WELL_KNOWN_TOP_MATCH_DOMAINS: &[(&str, &str)] = &[
+    ("Google", "https://google.com"),
+    ("YouTube", "https://youtube.com"),
+    ("Facebook", "https://facebook.com"),
+    ("X", "https://x.com"),
+    ("Instagram", "https://instagram.com"),
+    ("TikTok", "https://tiktok.com"),
+    ("GitHub", "https://github.com"),
+    ("Reddit", "https://reddit.com"),
+    ("Wikipedia", "https://wikipedia.org"),
+    ("Amazon", "https://amazon.com"),
+    ("Netflix", "https://netflix.com"),
+    ("LinkedIn", "https://linkedin.com"),
+    ("WhatsApp", "https://whatsapp.com"),
+    ("Telegram", "https://telegram.org"),
+    ("Meta", "https://meta.com"),
+];
+
+type TopMatchKey = (
+    u8,
+    usize,
+    std::cmp::Reverse<i64>,
+    std::cmp::Reverse<i64>,
+    u8,
+    usize,
+);
+
+/// Computes the best strong-match row (History / Bookmarks / QuickLinks / Well-known)
+/// above "What you typed". Strict tier ordering takes precedence over visit count;
+/// within a tier, shortest display URL wins first.
+fn compute_top_match(
+    ctx: &OmniboxQueryContext<'_>,
+    query_lower: &str,
+) -> Option<OmniboxSuggestion> {
+    if query_lower.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(TopMatchKey, String, String, String)> = None;
+    let mut try_push = |source_rank: u8,
+                        max_tier: u8,
+                        visit_count: i64,
+                        visited_at: i64,
+                        idx: usize,
+                        title: &str,
+                        url: &str| {
+        let trimmed_url = url.trim();
+        if trimmed_url.is_empty() || is_newtab_url(trimmed_url) {
+            return;
+        }
+        let Some(tier) = top_match_tier(title, trimmed_url, query_lower) else {
+            return;
+        };
+        if tier > max_tier {
+            return;
+        }
+        let display_url = strip_www(&strip_scheme_for_display(trimmed_url));
+        let key: TopMatchKey = (
+            tier,
+            display_url.len(),
+            std::cmp::Reverse(visit_count),
+            std::cmp::Reverse(visited_at),
+            source_rank,
+            idx,
+        );
+        if best.as_ref().is_none_or(|(b_key, _, _, _)| key < *b_key) {
+            best = Some((key, display_url, title.to_string(), trimmed_url.to_string()));
+        }
+    };
+
+    if ctx.filters.history {
+        for (idx, item) in ctx.history.iter().enumerate() {
+            try_push(
+                0,
+                4,
+                item.visit_count,
+                item.visited_at,
+                idx,
+                &item.title,
+                &item.url,
+            );
+        }
+    }
+    if ctx.filters.bookmarks {
+        for (idx, bm) in ctx.bookmarks.iter().enumerate() {
+            try_push(1, 4, 0, 0, idx, &bm.title, &bm.url);
+        }
+    }
+    for (idx, link) in ctx.quick_links.iter().enumerate() {
+        try_push(2, 4, 0, 0, idx, &link.title, &link.url);
+    }
+    for (idx, &(title, url)) in WELL_KNOWN_TOP_MATCH_DOMAINS.iter().enumerate() {
+        try_push(3, 1, 0, 0, idx, title, url);
+    }
+
+    let (_, display_url, title, url) = best?;
+    let subtitle = if title.trim().is_empty() {
+        None
+    } else {
+        Some(title)
+    };
+    Some(OmniboxSuggestion {
+        section: OmniboxSection::TopMatch,
+        title: display_url,
+        subtitle,
+        target: OmniboxTarget::Navigate(url),
+        history_id: None,
+    })
+}
+
+/// Returns the remaining suffix of `top_match_title` to append inline in the address bar
+/// when `top_match_title` starts with `typed` (case-insensitive) and has extra characters.
+pub fn inline_completion_suffix<'a>(typed: &str, top_match_title: &'a str) -> Option<&'a str> {
+    if typed.is_empty() || typed.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let mut m_indices = top_match_title.char_indices();
+    for tc in typed.chars() {
+        let (_, mc) = m_indices.next()?;
+        if !tc.eq_ignore_ascii_case(&mc) && tc.to_lowercase().ne(mc.to_lowercase()) {
+            return None;
+        }
+    }
+    let (next_idx, _) = m_indices.next()?;
+    Some(&top_match_title[next_idx..])
+}
+
+fn strip_www(display: &str) -> String {
+    let lower = display.to_ascii_lowercase();
+    if lower.starts_with("www.") {
+        display[4..].to_string()
+    } else {
+        display.to_string()
+    }
+}
+
+/// Returns strict strong-match tier (lower is stronger; visit_count never overrides tier):
+/// 0: exact root host match (host without www. or primary label == query, root path)
+/// 1: root host without www. starts with query (e.g. "faceb" -> facebook.com)
+/// 2: dot/hyphen host segment starts with query, or matched host with a sub-path
+/// 3: page title starts with query (for queries >= 2 chars)
+/// 4: URL contains query as a substring (for queries >= 2 chars)
+fn top_match_tier(title: &str, url: &str, query_lower: &str) -> Option<u8> {
+    if let Ok(parsed) = Url::parse(url) {
+        if let Some(host_raw) = parsed.host_str() {
+            let host_lower = host_raw.to_ascii_lowercase();
+            let host = host_lower.strip_prefix("www.").unwrap_or(&host_lower);
+            let primary_label = host.split('.').next().unwrap_or("");
+            let is_root = (parsed.path().is_empty() || parsed.path() == "/")
+                && parsed.query().is_none()
+                && parsed.fragment().is_none();
+
+            if is_root && (host == query_lower || primary_label == query_lower) {
+                return Some(0);
+            }
+            if is_root && host.starts_with(query_lower) {
+                return Some(1);
+            }
+            if host.starts_with(query_lower)
+                || host
+                    .split(['.', '-'])
+                    .any(|seg| !seg.is_empty() && seg.starts_with(query_lower))
+            {
+                return Some(2);
+            }
+        }
+    }
+
+    if query_lower.len() >= 2 && title.trim().to_ascii_lowercase().starts_with(query_lower) {
+        return Some(3);
+    }
+
+    if query_lower.len() >= 2
+        && strip_scheme_for_display(url)
+            .to_ascii_lowercase()
+            .contains(query_lower)
+    {
+        return Some(4);
+    }
+
+    None
 }
 
 fn match_score(title: &str, url: &str, query_lower: &str) -> Option<u8> {
@@ -605,15 +797,22 @@ mod tests {
             filters: &filters,
         });
 
-        assert_eq!(rows[0].section, OmniboxSection::Typed);
-        assert!(rows[0].title.contains("Search for 'meta' with DuckDuckGo"));
-        assert_eq!(rows[1].section, OmniboxSection::Tabs);
-        assert_eq!(rows[1].target, OmniboxTarget::SwitchTab(42));
-        assert_eq!(rows[2].section, OmniboxSection::Bookmarks);
-        assert_eq!(rows[3].section, OmniboxSection::History);
-        assert_eq!(rows[3].history_id, Some(7));
-        assert_eq!(rows[4].section, OmniboxSection::SearchSuggestions);
+        assert_eq!(rows[0].section, OmniboxSection::TopMatch);
+        assert_eq!(rows[0].title, "meta.com");
+        assert_eq!(rows[0].subtitle.as_deref(), Some("Meta"));
+        assert_eq!(
+            rows[0].target,
+            OmniboxTarget::Navigate("https://meta.com".to_string())
+        );
+        assert_eq!(rows[1].section, OmniboxSection::Typed);
+        assert!(rows[1].title.contains("Search for 'meta' with DuckDuckGo"));
+        assert_eq!(rows[2].section, OmniboxSection::Tabs);
+        assert_eq!(rows[2].target, OmniboxTarget::SwitchTab(42));
+        assert_eq!(rows[3].section, OmniboxSection::Bookmarks);
+        assert_eq!(rows[4].section, OmniboxSection::History);
+        assert_eq!(rows[4].history_id, Some(7));
         assert_eq!(rows[5].section, OmniboxSection::SearchSuggestions);
+        assert_eq!(rows[6].section, OmniboxSection::SearchSuggestions);
 
         // Toggle History filter off -> History section omitted cleanly.
         let no_hist = OmniboxFiltersConfig {
@@ -662,5 +861,236 @@ mod tests {
             got,
             vec!["meta business suite", "meta business manager", "meta"]
         );
+    }
+
+    #[test]
+    fn top_match_ranks_exact_root_host_above_high_visit_deep_urls() {
+        let filters = OmniboxFiltersConfig::default();
+
+        // 1) "facebook": root facebook.com (visit 1) must beat deep Meta Business URL (visit 50)
+        let fb_history = vec![
+            HistoryEntry {
+                id: 1,
+                url: "https://www.facebook.com/business/tools/meta-business-suite?bm=1".to_string(),
+                title: "Meta Business Suite - Facebook".to_string(),
+                visited_at: 500,
+                visit_count: 50,
+            },
+            HistoryEntry {
+                id: 2,
+                url: "https://www.facebook.com/".to_string(),
+                title: "Facebook".to_string(),
+                visited_at: 100,
+                visit_count: 1,
+            },
+        ];
+        let fb_rows = build_omnibox_suggestions(&OmniboxQueryContext {
+            raw_input: "facebook",
+            search_engine: "duckduckgo",
+            tabs: &[],
+            bookmarks: &[],
+            history: &fb_history,
+            ddg_suggestions: &[],
+            quick_links: &default_newtab_links(),
+            show_search_suggestions: false,
+            filters: &filters,
+        });
+        assert_eq!(fb_rows[0].section, OmniboxSection::TopMatch);
+        assert_eq!(fb_rows[0].title, "facebook.com");
+        assert_eq!(
+            fb_rows[0].target,
+            OmniboxTarget::Navigate("https://www.facebook.com/".to_string())
+        );
+
+        // 2) "youtube": root youtube.com (visit 3) beats youtube.com/watch?v=abc (visit 20) & m.youtube.com (visit 25)
+        let yt_history = vec![
+            HistoryEntry {
+                id: 1,
+                url: "https://m.youtube.com/watch?v=abc".to_string(),
+                title: "Subdomain video".to_string(),
+                visited_at: 200,
+                visit_count: 25,
+            },
+            HistoryEntry {
+                id: 2,
+                url: "https://www.youtube.com/watch?v=abc".to_string(),
+                title: "Video - YouTube".to_string(),
+                visited_at: 220,
+                visit_count: 20,
+            },
+            HistoryEntry {
+                id: 3,
+                url: "https://www.youtube.com/".to_string(),
+                title: "YouTube".to_string(),
+                visited_at: 180,
+                visit_count: 3,
+            },
+        ];
+        let yt_rows = build_omnibox_suggestions(&OmniboxQueryContext {
+            raw_input: "youtube",
+            search_engine: "duckduckgo",
+            tabs: &[],
+            bookmarks: &[],
+            history: &yt_history,
+            ddg_suggestions: &[],
+            quick_links: &default_newtab_links(),
+            show_search_suggestions: false,
+            filters: &filters,
+        });
+        assert_eq!(yt_rows[0].section, OmniboxSection::TopMatch);
+        assert_eq!(yt_rows[0].title, "youtube.com");
+        assert_eq!(yt_rows[0].subtitle.as_deref(), Some("YouTube"));
+        assert_eq!(
+            yt_rows[0].target,
+            OmniboxTarget::Navigate("https://www.youtube.com/".to_string())
+        );
+        assert_eq!(yt_rows[1].section, OmniboxSection::Typed);
+
+        // 3) "meta": Tier 0 exact host meta.com (visit 2) beats Tier 3 business.facebook.com (visit 10)
+        let meta_history = vec![
+            HistoryEntry {
+                id: 10,
+                url: "https://business.facebook.com/".to_string(),
+                title: "Meta Business Suite".to_string(),
+                visited_at: 400,
+                visit_count: 10,
+            },
+            HistoryEntry {
+                id: 11,
+                url: "https://meta.com/".to_string(),
+                title: "Meta".to_string(),
+                visited_at: 200,
+                visit_count: 2,
+            },
+        ];
+        let meta_rows = build_omnibox_suggestions(&OmniboxQueryContext {
+            raw_input: "meta",
+            search_engine: "duckduckgo",
+            tabs: &[],
+            bookmarks: &[],
+            history: &meta_history,
+            ddg_suggestions: &[],
+            quick_links: &default_newtab_links(),
+            show_search_suggestions: false,
+            filters: &filters,
+        });
+        assert_eq!(meta_rows[0].section, OmniboxSection::TopMatch);
+        assert_eq!(meta_rows[0].title, "meta.com");
+        assert_eq!(
+            meta_rows[0].target,
+            OmniboxTarget::Navigate("https://meta.com/".to_string())
+        );
+
+        // 4) Quick links fallback yields Top Match for "github"
+        let gh_rows = build_omnibox_suggestions(&OmniboxQueryContext {
+            raw_input: "github",
+            search_engine: "duckduckgo",
+            tabs: &[],
+            bookmarks: &[],
+            history: &[],
+            ddg_suggestions: &[],
+            quick_links: &default_newtab_links(),
+            show_search_suggestions: false,
+            filters: &filters,
+        });
+        assert_eq!(gh_rows[0].section, OmniboxSection::TopMatch);
+        assert_eq!(gh_rows[0].title, "github.com");
+        assert_eq!(
+            gh_rows[0].target,
+            OmniboxTarget::Navigate("https://github.com".to_string())
+        );
+
+        // 5) Unmatched query has no Top Match; "What you typed" stays index 0
+        let none_rows = build_omnibox_suggestions(&OmniboxQueryContext {
+            raw_input: "xyzabc123",
+            search_engine: "duckduckgo",
+            tabs: &[],
+            bookmarks: &[],
+            history: &fb_history,
+            ddg_suggestions: &[],
+            quick_links: &default_newtab_links(),
+            show_search_suggestions: false,
+            filters: &filters,
+        });
+        assert_eq!(none_rows[0].section, OmniboxSection::Typed);
+        assert!(none_rows[0]
+            .title
+            .contains("Search for 'xyzabc123' with DuckDuckGo"));
+
+        // 6) Short 1-char query skips title/path Top Match (tiers 3 and 4 require >= 2 chars)
+        let short_history = vec![HistoryEntry {
+            id: 99,
+            url: "https://example.org/q-guide".to_string(),
+            title: "Quail Reference".to_string(),
+            visited_at: 999,
+            visit_count: 50,
+        }];
+        let short_rows = build_omnibox_suggestions(&OmniboxQueryContext {
+            raw_input: "q",
+            search_engine: "duckduckgo",
+            tabs: &[],
+            bookmarks: &[],
+            history: &short_history,
+            ddg_suggestions: &[],
+            quick_links: &default_newtab_links(),
+            show_search_suggestions: false,
+            filters: &filters,
+        });
+        assert_eq!(short_rows[0].section, OmniboxSection::Typed);
+
+        // 7) adsmanager.facebook.com deep URL in History vs built-in well-known facebook.com fallback
+        let ads_only_history = vec![
+            HistoryEntry {
+                id: 201,
+                url: "https://adsmanager.facebook.com/adsmanager/manage/campaigns?nav_source=no_referrer"
+                    .to_string(),
+                title: "Ads Manager".to_string(),
+                visited_at: 800,
+                visit_count: 40,
+            },
+            HistoryEntry {
+                id: 202,
+                url: "https://m.facebook.com/".to_string(),
+                title: "Mobile Facebook".to_string(),
+                visited_at: 700,
+                visit_count: 5,
+            },
+        ];
+        let fb_builtin_rows = build_omnibox_suggestions(&OmniboxQueryContext {
+            raw_input: "facebook",
+            search_engine: "duckduckgo",
+            tabs: &[],
+            bookmarks: &[],
+            history: &ads_only_history,
+            ddg_suggestions: &[],
+            quick_links: &default_newtab_links(),
+            show_search_suggestions: false,
+            filters: &filters,
+        });
+        assert_eq!(fb_builtin_rows[0].section, OmniboxSection::TopMatch);
+        assert_eq!(fb_builtin_rows[0].title, "facebook.com");
+        assert_eq!(
+            fb_builtin_rows[0].target,
+            OmniboxTarget::Navigate("https://facebook.com".to_string())
+        );
+
+        // 8) Inline completion suffix matches prefix only
+        assert_eq!(
+            inline_completion_suffix("facebook", "facebook.com"),
+            Some(".com")
+        );
+        assert_eq!(
+            inline_completion_suffix("Face", "facebook.com"),
+            Some("book.com")
+        );
+        assert_eq!(
+            inline_completion_suffix("facebook.com", "facebook.com"),
+            None
+        );
+        assert_eq!(
+            inline_completion_suffix("meta", "business.facebook.com"),
+            None
+        );
+        assert_eq!(inline_completion_suffix("facebookx", "facebook.com"), None);
     }
 }

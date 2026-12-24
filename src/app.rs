@@ -55,7 +55,9 @@ use crate::memory::{
     MAX_DISCARDS_PER_CYCLE, MEMORY_SAMPLE_INTERVAL, MEMORY_SAVER_CHECK_INTERVAL,
 };
 use crate::newtab::render_newtab_page;
-use crate::omnibox::{OmniboxFilter, OmniboxQueryContext, OmniboxTarget, OpenTabSummary};
+use crate::omnibox::{
+    OmniboxFilter, OmniboxQueryContext, OmniboxSection, OmniboxTarget, OpenTabSummary,
+};
 use crate::settings_page::{apply_settings_json, render_settings_page};
 use crate::ui::autocomplete::{AutocompleteAction, AutocompletePopup};
 use crate::ui::bookmarks_popup::{
@@ -203,6 +205,7 @@ impl App {
             ui.effective_theme(),
             ui.dpi(),
         );
+        ui.toolbar.install_inline_completion_subclass();
         let extensions = Rc::new(RefCell::new(
             deduplicate_and_cleanup_extensions().unwrap_or_default(),
         ));
@@ -1239,7 +1242,7 @@ impl App {
         let (raw, addr_hwnd, anchor, effective, dpi) = {
             let ui = self.ui.borrow();
             (
-                ui.toolbar.address_text(),
+                ui.toolbar.typed_address_text(),
                 ui.toolbar.address_bar_hwnd(),
                 ui.toolbar.address_pill_screen_rect(),
                 ui.effective_theme(),
@@ -1301,6 +1304,17 @@ impl App {
             filters: &filters,
         };
         ac.update_omnibox(&ctx, schedule_ddg_fetch, anchor, effective, dpi);
+        let top_match_title = ac.suggestion_at(0).and_then(|item| {
+            if item.section == OmniboxSection::TopMatch {
+                Some(item.title)
+            } else {
+                None
+            }
+        });
+        self.ui
+            .borrow()
+            .toolbar
+            .sync_inline_completion(top_match_title.as_deref(), schedule_ddg_fetch);
     }
 
     pub fn on_autocomplete_select(self: &Rc<Self>, idx: usize) {
@@ -1831,9 +1845,17 @@ impl App {
                     } else if layout_changed {
                         self.layout();
                     }
-                    let auto_hide = self.config.borrow().download.auto_hide_bar;
+                    let (auto_hide, hist_policy) = {
+                        let cfg = self.config.borrow();
+                        (cfg.download.auto_hide_bar, cfg.history.auto_delete.clone())
+                    };
                     if !auto_hide {
                         let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_DOWNLOADS_AUTOHIDE) };
+                    }
+                    if !self.is_private {
+                        if let Some(conn) = self.history_conn.borrow().as_ref() {
+                            let _ = prune_old_history(conn, &hist_policy, unix_timestamp_now());
+                        }
                     }
                     self.sync_downloads_bar(false);
                     self.push_settings_memory_summary();

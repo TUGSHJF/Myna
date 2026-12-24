@@ -479,42 +479,72 @@ impl PopupState {
                 continue;
             }
             let row = [layout.rect[0], ry, layout.rect[2], layout.rect[3]];
+            let is_top_match = item.section == OmniboxSection::TopMatch;
             let is_active = self.selected == Some(idx)
                 || self.hovered == Some(HitTarget::Row(idx))
                 || self.hovered == Some(HitTarget::DeleteHistory(idx));
 
             if is_active {
-                canvas.rounded_rect_fill(row, item_radius, &[palette.tab_hover]);
+                let fill = if is_top_match {
+                    palette.top_match_bg
+                } else {
+                    palette.tab_hover
+                };
+                canvas.rounded_rect_fill(row, item_radius, &[fill]);
                 canvas.rounded_rect_stroke(
                     row,
                     item_radius,
-                    scale_alpha(palette.address_focus_border, 0.55),
+                    scale_alpha(
+                        palette.address_focus_border,
+                        if is_top_match { 0.80 } else { 0.55 },
+                    ),
                     1.0 * dpi_scale,
+                );
+            } else if is_top_match {
+                canvas.rounded_rect_fill(
+                    row,
+                    item_radius,
+                    &[scale_alpha(palette.top_match_bg, 0.72)],
                 );
             }
 
             let icon_x = row[0] + pad_x;
             let icon_y = row[1] + (row[3] - icon_size) * 0.5;
             let glyph = match item.section {
+                OmniboxSection::TopMatch | OmniboxSection::Tabs | OmniboxSection::QuickLinks => {
+                    Glyph::Globe
+                }
                 OmniboxSection::Typed => match item.subtitle {
                     Some(_) => Glyph::Globe,
                     None => Glyph::Search,
                 },
-                OmniboxSection::Tabs | OmniboxSection::QuickLinks => Glyph::Globe,
                 OmniboxSection::Bookmarks => Glyph::Star,
                 OmniboxSection::History => Glyph::Clock,
                 OmniboxSection::SearchSuggestions => Glyph::Search,
             };
-            let icon_color = if item.section == OmniboxSection::Bookmarks || is_active {
-                palette.address_focus_border
-            } else {
-                palette.icon_neutral
-            };
+            let icon_color =
+                if is_top_match || item.section == OmniboxSection::Bookmarks || is_active {
+                    palette.address_focus_border
+                } else {
+                    palette.icon_neutral
+                };
             canvas.draw_glyph(glyph, icon_x, icon_y, icon_size, icon_color);
 
             let text_x = icon_x + icon_size + icon_gap;
             let mut right_edge = row[0] + row[2] - pad_x;
-            if let Some(del_rect) = layout.delete_rect {
+            if is_top_match {
+                let badge_w = 68.0 * dpi_scale;
+                let badge_x = right_edge - badge_w;
+                canvas.draw_text_styled(
+                    "Top Match",
+                    [badge_x, row[1], badge_w, row[3]],
+                    11.5 * dpi_scale,
+                    palette.text_muted,
+                    false,
+                    false,
+                );
+                right_edge = badge_x - 8.0 * dpi_scale;
+            } else if let Some(del_rect) = layout.delete_rect {
                 let dr = [
                     del_rect[0],
                     del_rect[1] - self.scroll_y,
@@ -1317,7 +1347,7 @@ unsafe extern "system" fn autocomplete_edit_subclass_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::default_newtab_links;
+    use crate::config::{default_newtab_links, OmniboxFiltersConfig};
 
     #[test]
     fn quick_links_serve_as_fallback_and_caps_total_rows() {
@@ -1334,8 +1364,9 @@ mod tests {
             show_search_suggestions: true,
             filters: &filters,
         });
-        assert_eq!(rows[0].section, OmniboxSection::Typed);
-        assert!(rows.len() >= 3);
-        assert_eq!(rows[1].section, OmniboxSection::QuickLinks);
+        assert_eq!(rows[0].section, OmniboxSection::TopMatch);
+        assert_eq!(rows[1].section, OmniboxSection::Typed);
+        assert!(rows.len() >= 4);
+        assert_eq!(rows[2].section, OmniboxSection::QuickLinks);
     }
 }
