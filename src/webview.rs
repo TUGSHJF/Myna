@@ -2,36 +2,65 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{anyhow, Result};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2BrowserExtension,
-    ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment10,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2Profile7, ICoreWebView2_13,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PREFERRED_COLOR_SCHEME,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_WEB_ERROR_STATUS,
-    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    ICoreWebView2Controller, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
+    ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions, ICoreWebView2Profile7,
+    ICoreWebView2Settings4, ICoreWebView2Settings6, ICoreWebView2_13, ICoreWebView2_4,
+    ICoreWebView2_8, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler,
-    BrowserExtensionRemoveCompletedHandler, CoreWebView2EnvironmentOptions,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
+    BrowserExtensionRemoveCompletedHandler, BytesReceivedChangedEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
+    DownloadStartingEventHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
     ProfileGetBrowserExtensionsCompletedHandler, SourceChangedEventHandler,
-    WebMessageReceivedEventHandler,
+    StateChangedEventHandler, WebMessageReceivedEventHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_F5, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT, VK_TAB,
+    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_F5, VK_LEFT, VK_MENU, VK_OEM_COMMA, VK_RIGHT, VK_SHIFT,
+    VK_TAB,
 };
 
+use crate::config::clamp_renderer_process_limit;
+use crate::downloads::DownloadState;
+use crate::error_page::{validate_error_html, MINIMAL_ERROR_HTML};
 use crate::extensions::{apply_synced_id, resolve_extension_dir, ExtensionEntry};
-use crate::util::NEWTAB_URL;
+use crate::util::{HISTORY_URL, NEWTAB_URL, SETTINGS_URL};
+
+pub const WEBVIEW_MEMORY_BROWSER_ARGS: &str =
+    "--disable-features=msEdgeOnRamp,msEdgeShopping,msEdgeIdentity,msEdgeSync,msEdgeMediaFoundation,msEdgeCollections,msEdgeReadAloud,msEdgeTranslate,msEdgePasswordManager,msEdgeAutofill,msEdgeSidebar,msEdgeVideoCapture \
+     --enable-features=MemorySaver \
+     --disable-background-networking --disable-component-update --disable-default-apps \
+     --disable-sync --disable-breakpad --no-pings --disable-domain-reliability \
+     --disable-client-side-phishing-detection --disable-ipc-flooding-protection \
+     --disable-hang-monitor --disable-prompt-on-repost \
+     --autoplay-policy=user-gesture-required --disable-background-video-track --limit-fps=60";
+
+static RENDERER_PROCESS_LIMIT: AtomicU32 = AtomicU32::new(0);
+
+pub fn build_memory_browser_args(renderer_process_limit: u32) -> String {
+    let clamped = clamp_renderer_process_limit(renderer_process_limit);
+    if clamped > 0 {
+        format!("{WEBVIEW_MEMORY_BROWSER_ARGS} --renderer-process-limit={clamped}")
+    } else {
+        WEBVIEW_MEMORY_BROWSER_ARGS.to_string()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NavigationState {
@@ -70,12 +99,21 @@ pub enum Shortcut {
     PrevTab,
     SelectTab(usize),
     OpenExtensions,
+    OpenSettings,
+    ToggleBookmark,
+    ManageBookmarks,
+    OpenHistory,
+    OpenDownloads,
     Escape,
     #[cfg(debug_assertions)]
     OpenDevTools,
 }
 
 pub type StartupExtensionSync = (Vec<ExtensionEntry>, Rc<dyn Fn(Vec<ExtensionEntry>)>);
+pub type DownloadStartCallback =
+    Rc<dyn Fn(String, String, i64, ICoreWebView2DownloadOperation) -> Option<(u64, PathBuf)>>;
+pub type DownloadProgressCallback = Rc<dyn Fn(u64, i64, i64)>;
+pub type DownloadStateCallback = Rc<dyn Fn(u64, DownloadState, i64, i64)>;
 
 pub struct WebViewCallbacks {
     pub on_ready: Rc<dyn Fn()>,
@@ -83,12 +121,25 @@ pub struct WebViewCallbacks {
     pub on_url_changed: Rc<dyn Fn(String)>,
     pub on_title_changed: Rc<dyn Fn(String)>,
     pub on_state_changed: Rc<dyn Fn(NavigationState)>,
+    pub on_navigation_completed: Option<Rc<dyn Fn(String, String)>>,
     pub on_navigation_failed: Rc<dyn Fn(String, COREWEBVIEW2_WEB_ERROR_STATUS)>,
     pub on_web_message: Rc<dyn Fn(String)>,
     pub on_focus_address_bar: Rc<dyn Fn()>,
     pub on_shortcut: Rc<dyn Fn(Shortcut)>,
+    pub on_download_starting: Option<DownloadStartCallback>,
+    pub on_download_progress: Option<DownloadProgressCallback>,
+    pub on_download_state: Option<DownloadStateCallback>,
     pub on_got_focus: Option<Rc<dyn Fn()>>,
     pub on_lost_focus: Option<Rc<dyn Fn()>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SyntheticPage {
+    #[default]
+    None,
+    NewTab,
+    Settings,
+    History,
 }
 
 #[derive(Default)]
@@ -101,6 +152,7 @@ struct EventTokens {
     new_window_requested: Option<i64>,
     web_message_received: Option<i64>,
     accelerator_key_pressed: Option<i64>,
+    download_starting: Option<i64>,
     got_focus: Option<i64>,
     lost_focus: Option<i64>,
 }
@@ -116,8 +168,12 @@ struct Inner {
     pending_newtab_html: RefCell<Option<String>>,
     navigating_urls: RefCell<HashMap<u64, String>>,
     known_newtab_data_uris: RefCell<HashSet<String>>,
+    known_settings_data_uris: RefCell<HashSet<String>>,
+    known_history_data_uris: RefCell<HashSet<String>>,
     showing_error_for: RefCell<Option<String>>,
-    showing_newtab: Cell<bool>,
+    synthetic_page: Cell<SyntheticPage>,
+    pending_synthetic: Cell<SyntheticPage>,
+    browser_pid: Cell<Option<u32>>,
     bounds: Cell<RECT>,
     visible: Cell<bool>,
     color_scheme: Cell<PreferredColorScheme>,
@@ -128,22 +184,53 @@ impl Inner {
         if raw_url.is_empty() {
             return None;
         }
+        let cur = self.synthetic_page.get();
+        if self.known_settings_data_uris.borrow().contains(raw_url)
+            || ((raw_url.starts_with("data:text/html;") || raw_url == "about:blank")
+                && cur == SyntheticPage::Settings)
+        {
+            if self.showing_error_for.borrow().is_none() {
+                if raw_url.starts_with("data:text/html;") {
+                    self.known_settings_data_uris
+                        .borrow_mut()
+                        .insert(raw_url.to_string());
+                }
+                self.synthetic_page.set(SyntheticPage::Settings);
+                return Some(SETTINGS_URL.to_string());
+            }
+            return None;
+        }
+        if self.known_history_data_uris.borrow().contains(raw_url)
+            || ((raw_url.starts_with("data:text/html;") || raw_url == "about:blank")
+                && cur == SyntheticPage::History)
+        {
+            if self.showing_error_for.borrow().is_none() {
+                if raw_url.starts_with("data:text/html;") {
+                    self.known_history_data_uris
+                        .borrow_mut()
+                        .insert(raw_url.to_string());
+                }
+                self.synthetic_page.set(SyntheticPage::History);
+                return Some(HISTORY_URL.to_string());
+            }
+            return None;
+        }
         let is_known_newtab =
             raw_url == "about:blank" || self.known_newtab_data_uris.borrow().contains(raw_url);
         if is_known_newtab {
             if self.showing_error_for.borrow().is_none() {
-                self.showing_newtab.set(true);
+                self.synthetic_page.set(SyntheticPage::NewTab);
                 return Some(NEWTAB_URL.to_string());
             }
             return None;
         }
-        if raw_url.starts_with("data:text/html;") && self.showing_newtab.get() {
+        if raw_url.starts_with("data:text/html;") && cur == SyntheticPage::NewTab {
             self.known_newtab_data_uris
                 .borrow_mut()
                 .insert(raw_url.to_string());
             return Some(NEWTAB_URL.to_string());
         }
-        self.showing_newtab.set(false);
+        self.synthetic_page.set(SyntheticPage::None);
         Some(raw_url.to_string())
     }
 }
@@ -154,6 +241,10 @@ pub struct BrowserWebView {
 }
 
 impl BrowserWebView {
+    pub fn set_renderer_process_limit(limit: u32) {
+        RENDERER_PROCESS_LIMIT.store(clamp_renderer_process_limit(limit), Ordering::Relaxed);
+    }
+
     /// Creates an embedded WebView2 configured with an initial built-in New Tab HTML document.
     #[allow(clippy::too_many_arguments)]
     pub fn create_with_newtab(
@@ -172,6 +263,59 @@ impl BrowserWebView {
             shared_env,
             String::new(),
             Some(newtab_html),
+            SyntheticPage::NewTab,
+            initial_scheme,
+            is_private,
+            startup_sync,
+            callbacks,
+        )
+    }
+
+    /// Creates an embedded WebView2 initialized with the built-in Settings HTML document.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_settings(
+        parent: HWND,
+        user_data_dir: Option<PathBuf>,
+        shared_env: Option<ICoreWebView2Environment>,
+        settings_html: String,
+        initial_scheme: PreferredColorScheme,
+        is_private: bool,
+        startup_sync: Option<StartupExtensionSync>,
+        callbacks: WebViewCallbacks,
+    ) -> Result<Self> {
+        Self::create_internal(
+            parent,
+            user_data_dir,
+            shared_env,
+            String::new(),
+            Some(settings_html),
+            SyntheticPage::Settings,
+            initial_scheme,
+            is_private,
+            startup_sync,
+            callbacks,
+        )
+    }
+
+    /// Creates an embedded WebView2 initialized with the built-in History HTML document.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_history(
+        parent: HWND,
+        user_data_dir: Option<PathBuf>,
+        shared_env: Option<ICoreWebView2Environment>,
+        history_html: String,
+        initial_scheme: PreferredColorScheme,
+        is_private: bool,
+        startup_sync: Option<StartupExtensionSync>,
+        callbacks: WebViewCallbacks,
+    ) -> Result<Self> {
+        Self::create_internal(
+            parent,
+            user_data_dir,
+            shared_env,
+            String::new(),
+            Some(history_html),
+            SyntheticPage::History,
             initial_scheme,
             is_private,
             startup_sync,
@@ -197,6 +341,7 @@ impl BrowserWebView {
             shared_env,
             initial_url,
             None,
+            SyntheticPage::None,
             initial_scheme,
             is_private,
             startup_sync,
@@ -211,6 +356,7 @@ impl BrowserWebView {
         shared_env: Option<ICoreWebView2Environment>,
         initial_url: String,
         initial_newtab_html: Option<String>,
+        initial_synthetic: SyntheticPage,
         initial_scheme: PreferredColorScheme,
         is_private: bool,
         startup_sync: Option<StartupExtensionSync>,
@@ -227,8 +373,12 @@ impl BrowserWebView {
             pending_newtab_html: RefCell::new(initial_newtab_html),
             navigating_urls: RefCell::new(HashMap::new()),
             known_newtab_data_uris: RefCell::new(HashSet::new()),
+            known_settings_data_uris: RefCell::new(HashSet::new()),
+            known_history_data_uris: RefCell::new(HashSet::new()),
             showing_error_for: RefCell::new(None),
-            showing_newtab: Cell::new(false),
+            synthetic_page: Cell::new(initial_synthetic),
+            pending_synthetic: Cell::new(initial_synthetic),
+            browser_pid: Cell::new(None),
             bounds: Cell::new(RECT::default()),
             visible: Cell::new(true),
             color_scheme: Cell::new(initial_scheme),
@@ -247,7 +397,12 @@ impl BrowserWebView {
         }
 
         let raw_options = CoreWebView2EnvironmentOptions::default();
-        unsafe { raw_options.set_are_browser_extensions_enabled(true) };
+        let browser_args =
+            build_memory_browser_args(RENDERER_PROCESS_LIMIT.load(Ordering::Relaxed));
+        unsafe {
+            raw_options.set_are_browser_extensions_enabled(true);
+            raw_options.set_additional_browser_arguments(browser_args);
+        };
         let options: ICoreWebView2EnvironmentOptions = raw_options.into();
         let user_data_hstring = user_data_dir
             .as_ref()
@@ -380,8 +535,21 @@ impl BrowserWebView {
             }
         };
 
+        let mut bpid = 0u32;
+        if unsafe { webview.BrowserProcessId(&mut bpid) }.is_ok() && bpid != 0 {
+            inner.browser_pid.set(Some(bpid));
+        }
+
         if let Ok(settings) = unsafe { webview.Settings() } {
             let _ = unsafe { settings.SetIsBuiltInErrorPageEnabled(false) };
+            let _ = unsafe { settings.SetIsStatusBarEnabled(false) };
+            if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                let _ = unsafe { s4.SetIsPasswordAutosaveEnabled(false) };
+                let _ = unsafe { s4.SetIsGeneralAutofillEnabled(false) };
+            }
+            if let Ok(s6) = settings.cast::<ICoreWebView2Settings6>() {
+                let _ = unsafe { s6.SetIsSwipeNavigationEnabled(false) };
+            }
             #[cfg(not(debug_assertions))]
             {
                 let _ = unsafe { settings.SetAreDevToolsEnabled(false) };
@@ -411,7 +579,9 @@ impl BrowserWebView {
         let navigate_pending = Rc::new(move || {
             if let Some(html) = &pending_newtab {
                 *inner_nav.showing_error_for.borrow_mut() = None;
-                inner_nav.showing_newtab.set(true);
+                inner_nav
+                    .synthetic_page
+                    .set(inner_nav.pending_synthetic.get());
                 let hhtml = HSTRING::from(html.as_str());
                 if let Err(err) = unsafe { webview.NavigateToString(&hhtml) } {
                     debug_log_com_error(parent_hwnd, "ICoreWebView2::NavigateToString", &err);
@@ -473,17 +643,41 @@ impl BrowserWebView {
                     String::new()
                 };
 
-                if uri == "about:blank" || inner_ref.known_newtab_data_uris.borrow().contains(&uri)
+                let cur_syn = inner_ref.synthetic_page.get();
+                if inner_ref.known_settings_data_uris.borrow().contains(&uri)
+                    || ((uri.starts_with("data:text/html;") || uri == "about:blank")
+                        && cur_syn == SyntheticPage::Settings)
                 {
                     if inner_ref.showing_error_for.borrow().is_none() {
-                        inner_ref.showing_newtab.set(true);
+                        if uri.starts_with("data:text/html;") {
+                            inner_ref.known_settings_data_uris.borrow_mut().insert(uri);
+                        }
+                        inner_ref.synthetic_page.set(SyntheticPage::Settings);
+                        on_url(SETTINGS_URL.to_string());
+                    }
+                } else if inner_ref.known_history_data_uris.borrow().contains(&uri)
+                    || ((uri.starts_with("data:text/html;") || uri == "about:blank")
+                        && cur_syn == SyntheticPage::History)
+                {
+                    if inner_ref.showing_error_for.borrow().is_none() {
+                        if uri.starts_with("data:text/html;") {
+                            inner_ref.known_history_data_uris.borrow_mut().insert(uri);
+                        }
+                        inner_ref.synthetic_page.set(SyntheticPage::History);
+                        on_url(HISTORY_URL.to_string());
+                    }
+                } else if uri == "about:blank"
+                    || inner_ref.known_newtab_data_uris.borrow().contains(&uri)
+                {
+                    if inner_ref.showing_error_for.borrow().is_none() {
+                        inner_ref.synthetic_page.set(SyntheticPage::NewTab);
                         on_url(NEWTAB_URL.to_string());
                     }
-                } else if uri.starts_with("data:text/html;") && inner_ref.showing_newtab.get() {
+                } else if uri.starts_with("data:text/html;") && cur_syn == SyntheticPage::NewTab {
                     inner_ref.known_newtab_data_uris.borrow_mut().insert(uri);
                 } else if !uri.is_empty() {
                     *inner_ref.showing_error_for.borrow_mut() = None;
-                    inner_ref.showing_newtab.set(false);
+                    inner_ref.synthetic_page.set(SyntheticPage::None);
                     inner_ref
                         .navigating_urls
                         .borrow_mut()
@@ -540,12 +734,13 @@ impl BrowserWebView {
             tokens.history_changed = Some(token);
         }
 
-        // NavigationCompleted (syncs loading state, URL, title, and triggers error page on failure)
+        // NavigationCompleted (syncs loading state, URL, title, history, and error page)
         {
             let inner_ref = Rc::clone(inner);
             let on_url = Rc::clone(&callbacks.on_url_changed);
             let on_title = Rc::clone(&callbacks.on_title_changed);
             let on_state = Rc::clone(&callbacks.on_state_changed);
+            let on_nav_done = callbacks.on_navigation_completed.as_ref().map(Rc::clone);
             let on_failed = Rc::clone(&callbacks.on_navigation_failed);
             let handler = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                 let mut is_success = BOOL::from(true);
@@ -569,19 +764,36 @@ impl BrowserWebView {
                     on_state(state);
 
                     if !is_success.as_bool() {
-                        if error_status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                        if should_show_navigation_error(error_status)
+                            && inner_ref.controller.borrow().is_some()
+                            && inner_ref.webview.borrow().is_some()
+                        {
                             let failed_url = tracked_url.unwrap_or_else(|| read_source(&wv));
-                            on_failed(failed_url, error_status);
+                            if !failed_url.trim().is_empty() && !failed_url.starts_with("data:") {
+                                on_failed(failed_url, error_status);
+                            }
                         }
                         return Ok(());
                     }
 
                     let url = read_source(&wv);
-                    if let Some(mapped) = inner_ref.map_display_url(&url) {
-                        on_url(mapped);
+                    let mapped_opt = inner_ref.map_display_url(&url);
+                    if let Some(ref mapped) = mapped_opt {
+                        on_url(mapped.clone());
                     }
+                    let title = if inner_ref.showing_error_for.borrow().is_none() {
+                        let t = read_title(&wv);
+                        on_title(t.clone());
+                        t
+                    } else {
+                        String::new()
+                    };
                     if inner_ref.showing_error_for.borrow().is_none() {
-                        on_title(read_title(&wv));
+                        if let (Some(done_cb), Some(recorded_url)) =
+                            (on_nav_done.as_ref(), mapped_opt)
+                        {
+                            done_cb(recorded_url, title);
+                        }
                     }
                 } else {
                     inner_ref.state.set(state);
@@ -699,6 +911,21 @@ impl BrowserWebView {
                 } else if ctrl && shift && !alt && vkey == u32::from(b'E') {
                     let _ = unsafe { args.SetHandled(true) };
                     on_shortcut(Shortcut::OpenExtensions);
+                } else if ctrl && !shift && !alt && vkey == u32::from(VK_OEM_COMMA.0) {
+                    let _ = unsafe { args.SetHandled(true) };
+                    on_shortcut(Shortcut::OpenSettings);
+                } else if ctrl && !shift && !alt && vkey == u32::from(b'D') {
+                    let _ = unsafe { args.SetHandled(true) };
+                    on_shortcut(Shortcut::ToggleBookmark);
+                } else if ctrl && !shift && !alt && vkey == u32::from(b'B') {
+                    let _ = unsafe { args.SetHandled(true) };
+                    on_shortcut(Shortcut::ManageBookmarks);
+                } else if ctrl && !shift && !alt && vkey == u32::from(b'H') {
+                    let _ = unsafe { args.SetHandled(true) };
+                    on_shortcut(Shortcut::OpenHistory);
+                } else if ctrl && !shift && !alt && vkey == u32::from(b'J') {
+                    let _ = unsafe { args.SetHandled(true) };
+                    on_shortcut(Shortcut::OpenDownloads);
                 } else if !ctrl && !shift && !alt && vkey == u32::from(VK_ESCAPE.0) {
                     on_shortcut(Shortcut::Escape);
                 } else if ctrl && !shift && !alt && vkey == u32::from(b'T') {
@@ -740,6 +967,106 @@ impl BrowserWebView {
 
         *inner.tokens.borrow_mut() = tokens;
 
+        // Downloads (ICoreWebView2_4::add_DownloadStarting)
+        if let Some(on_start) = callbacks.on_download_starting.as_ref().map(Rc::clone) {
+            if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
+                let on_prog = callbacks.on_download_progress.as_ref().map(Rc::clone);
+                let on_st = callbacks.on_download_state.as_ref().map(Rc::clone);
+                let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let Ok(op) = (unsafe { args.DownloadOperation() }) else {
+                        return Ok(());
+                    };
+                    let mut uri_raw = PWSTR::null();
+                    let url = if unsafe { op.Uri(&mut uri_raw) }.is_ok() {
+                        take_pwstr(uri_raw)
+                    } else {
+                        String::new()
+                    };
+                    let mut path_raw = PWSTR::null();
+                    let suggested = if unsafe { args.ResultFilePath(&mut path_raw) }.is_ok() {
+                        take_pwstr(path_raw)
+                    } else {
+                        String::new()
+                    };
+                    let mut total_bytes = -1i64;
+                    let _ = unsafe { op.TotalBytesToReceive(&mut total_bytes) };
+
+                    let deferral = unsafe { args.GetDeferral() }.ok();
+                    if let Some((dl_id, target_path)) =
+                        on_start(url, suggested, total_bytes, op.clone())
+                    {
+                        let hpath = HSTRING::from(target_path.to_string_lossy().as_ref());
+                        let _ = unsafe { args.SetResultFilePath(&hpath) };
+                        let _ = unsafe { args.SetHandled(true) };
+
+                        if let Some(ref prog_cb) = on_prog {
+                            let cb = Rc::clone(prog_cb);
+                            let ph = BytesReceivedChangedEventHandler::create(Box::new(
+                                move |sender, _| {
+                                    if let Some(op_ref) = sender {
+                                        let mut rec = 0i64;
+                                        let mut tot = -1i64;
+                                        let _ = unsafe { op_ref.BytesReceived(&mut rec) };
+                                        let _ = unsafe { op_ref.TotalBytesToReceive(&mut tot) };
+                                        cb(dl_id, rec, tot);
+                                    }
+                                    Ok(())
+                                },
+                            ));
+                            let mut tok = 0;
+                            let _ = unsafe { op.add_BytesReceivedChanged(&ph, &mut tok) };
+                        }
+
+                        if let Some(ref st_cb) = on_st {
+                            let cb = Rc::clone(st_cb);
+                            let sh =
+                                StateChangedEventHandler::create(Box::new(move |sender, _| {
+                                    if let Some(op_ref) = sender {
+                                        let mut raw_state = Default::default();
+                                        let mut rec = 0i64;
+                                        let mut tot = -1i64;
+                                        let _ = unsafe { op_ref.State(&mut raw_state) };
+                                        let _ = unsafe { op_ref.BytesReceived(&mut rec) };
+                                        let _ = unsafe { op_ref.TotalBytesToReceive(&mut tot) };
+                                        let mapped = if raw_state
+                                            == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                                        {
+                                            DownloadState::Completed
+                                        } else if raw_state
+                                            == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+                                        {
+                                            let mut reason = Default::default();
+                                            let _ = unsafe { op_ref.InterruptReason(&mut reason) };
+                                            DownloadState::Interrupted(format!("{reason:?}"))
+                                        } else {
+                                            DownloadState::InProgress
+                                        };
+                                        cb(dl_id, mapped, rec, tot);
+                                    }
+                                    Ok(())
+                                }));
+                            let mut tok = 0;
+                            let _ = unsafe { op.add_StateChanged(&sh, &mut tok) };
+                        }
+                    } else {
+                        let _ = unsafe { args.SetCancel(true) };
+                        let _ = unsafe { args.SetHandled(true) };
+                    }
+                    if let Some(d) = deferral {
+                        let _ = unsafe { d.Complete() };
+                    }
+                    Ok(())
+                }));
+                let mut token = 0;
+                if unsafe { wv4.add_DownloadStarting(&handler, &mut token) }.is_ok() {
+                    inner.tokens.borrow_mut().download_starting = Some(token);
+                }
+            }
+        }
+
         if let Some(cb) = callbacks.on_got_focus.as_ref().map(Rc::clone) {
             let handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
                 cb();
@@ -765,7 +1092,8 @@ impl BrowserWebView {
 
     pub fn navigate(&self, url: &str) -> Result<()> {
         *self.inner.showing_error_for.borrow_mut() = None;
-        self.inner.showing_newtab.set(false);
+        self.inner.synthetic_page.set(SyntheticPage::None);
+        self.inner.pending_synthetic.set(SyntheticPage::None);
         *self.inner.pending_newtab_html.borrow_mut() = None;
         let wv_guard = self.inner.webview.borrow();
         if let Some(wv) = wv_guard.as_ref() {
@@ -782,7 +1110,8 @@ impl BrowserWebView {
 
     pub fn navigate_to_newtab(&self, html: &str) -> Result<()> {
         *self.inner.showing_error_for.borrow_mut() = None;
-        self.inner.showing_newtab.set(true);
+        self.inner.synthetic_page.set(SyntheticPage::NewTab);
+        self.inner.pending_synthetic.set(SyntheticPage::NewTab);
         *self.inner.pending_url.borrow_mut() = None;
         if let Some(wv) = self.inner.webview.borrow().as_ref() {
             let hhtml = HSTRING::from(html);
@@ -796,17 +1125,80 @@ impl BrowserWebView {
         Ok(())
     }
 
-    pub fn show_error_page(&self, failed_url: &str, html: &str) -> Result<()> {
-        *self.inner.showing_error_for.borrow_mut() = Some(failed_url.to_string());
-        self.inner.showing_newtab.set(false);
+    pub fn navigate_to_settings(&self, html: &str) -> Result<()> {
+        *self.inner.showing_error_for.borrow_mut() = None;
+        self.inner.synthetic_page.set(SyntheticPage::Settings);
+        self.inner.pending_synthetic.set(SyntheticPage::Settings);
+        *self.inner.pending_url.borrow_mut() = None;
         if let Some(wv) = self.inner.webview.borrow().as_ref() {
             let hhtml = HSTRING::from(html);
             unsafe { wv.NavigateToString(&hhtml) }.map_err(|err| {
                 debug_log_com_error(self.inner.parent, "ICoreWebView2::NavigateToString", &err);
-                anyhow!("Failed to show error page: {err}")
+                anyhow!("Failed to render Settings page: {err}")
             })?;
+        } else {
+            *self.inner.pending_newtab_html.borrow_mut() = Some(html.to_string());
         }
         Ok(())
+    }
+
+    pub fn navigate_to_history(&self, html: &str) -> Result<()> {
+        *self.inner.showing_error_for.borrow_mut() = None;
+        self.inner.synthetic_page.set(SyntheticPage::History);
+        self.inner.pending_synthetic.set(SyntheticPage::History);
+        *self.inner.pending_url.borrow_mut() = None;
+        if let Some(wv) = self.inner.webview.borrow().as_ref() {
+            let hhtml = HSTRING::from(html);
+            unsafe { wv.NavigateToString(&hhtml) }.map_err(|err| {
+                debug_log_com_error(self.inner.parent, "ICoreWebView2::NavigateToString", &err);
+                anyhow!("Failed to render History page: {err}")
+            })?;
+        } else {
+            *self.inner.pending_newtab_html.borrow_mut() = Some(html.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn has_live_controller(&self) -> bool {
+        self.inner.controller.borrow().is_some() && self.inner.webview.borrow().is_some()
+    }
+
+    pub fn show_error_page(&self, failed_url: &str, html: &str) -> Result<()> {
+        if !self.has_live_controller() || failed_url.trim().is_empty() {
+            return Ok(());
+        }
+        let safe_html = validate_error_html(html).unwrap_or(MINIMAL_ERROR_HTML);
+        *self.inner.showing_error_for.borrow_mut() = Some(failed_url.to_string());
+        self.inner.synthetic_page.set(SyntheticPage::None);
+        if let Some(wv) = self.inner.webview.borrow().as_ref() {
+            let hhtml = HSTRING::from(safe_html);
+            if let Err(err) = unsafe { wv.NavigateToString(&hhtml) } {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[myna::error_page] NavigateToString failed for {failed_url}: 0x{:08X} ({})",
+                    err.code().0 as u32,
+                    err.message()
+                );
+                return Err(anyhow!("Failed to show error page: {err}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a string message from the host to scripts running inside the page.
+    pub fn post_web_message(&self, msg: &str) -> Result<()> {
+        let Some(wv) = self.inner.webview.borrow().as_ref().cloned() else {
+            return Ok(());
+        };
+        let hmsg = HSTRING::from(msg);
+        unsafe { wv.PostWebMessageAsString(&hmsg) }.map_err(|err| {
+            debug_log_com_error(
+                self.inner.parent,
+                "ICoreWebView2::PostWebMessageAsString",
+                &err,
+            );
+            anyhow!("Failed to post web message: {err}")
+        })
     }
 
     pub fn go_back(&self) -> Result<()> {
@@ -939,10 +1331,33 @@ impl BrowserWebView {
         self.inner.state.get()
     }
 
+    pub fn browser_process_id(&self) -> Option<u32> {
+        self.inner.browser_pid.get()
+    }
+
+    /// Queries `ICoreWebView2_8::IsDocumentPlayingAudio` when available.
+    pub fn is_playing_audio(&self) -> bool {
+        let Some(wv) = self.inner.webview.borrow().as_ref().cloned() else {
+            return false;
+        };
+        let Ok(wv8) = wv.cast::<ICoreWebView2_8>() else {
+            return false;
+        };
+        let mut playing = BOOL::default();
+        unsafe { wv8.IsDocumentPlayingAudio(&mut playing) }.is_ok() && playing.as_bool()
+    }
+
     pub fn close(&self) {
         let tokens = std::mem::take(&mut *self.inner.tokens.borrow_mut());
         let controller = self.inner.controller.borrow_mut().take();
         let webview = self.inner.webview.borrow_mut().take();
+        *self.inner.environment.borrow_mut() = None;
+        self.inner.known_newtab_data_uris.borrow_mut().clear();
+        self.inner.known_settings_data_uris.borrow_mut().clear();
+        self.inner.known_history_data_uris.borrow_mut().clear();
+        *self.inner.pending_url.borrow_mut() = None;
+        *self.inner.pending_newtab_html.borrow_mut() = None;
+        self.inner.navigating_urls.borrow_mut().clear();
 
         if let Some(wv) = webview {
             if let Some(t) = tokens.navigation_starting {
@@ -965,6 +1380,11 @@ impl BrowserWebView {
             }
             if let Some(t) = tokens.web_message_received {
                 let _ = unsafe { wv.remove_WebMessageReceived(t) };
+            }
+            if let Some(t) = tokens.download_starting {
+                if let Ok(wv4) = wv.cast::<ICoreWebView2_4>() {
+                    let _ = unsafe { wv4.remove_DownloadStarting(t) };
+                }
             }
         }
 
@@ -1379,3 +1799,47 @@ fn debug_log_com_error(parent: HWND, context: &str, err: &windows::core::Error) 
 
 #[cfg(not(debug_assertions))]
 fn debug_log_com_error(_parent: HWND, _context: &str, _err: &windows::core::Error) {}
+
+pub fn should_show_navigation_error(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> bool {
+    status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+        && status != COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN
+        && status.0 != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_benign_navigation_error_statuses() {
+        assert!(!should_show_navigation_error(
+            COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+        ));
+        assert!(!should_show_navigation_error(
+            COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN
+        ));
+        assert!(!should_show_navigation_error(
+            COREWEBVIEW2_WEB_ERROR_STATUS(0)
+        ));
+        assert!(should_show_navigation_error(
+            webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED
+        ));
+    }
+
+    #[test]
+    fn builds_memory_browser_args_with_and_without_renderer_limit() {
+        let unlimited = build_memory_browser_args(0);
+        assert!(unlimited.contains("--enable-features=MemorySaver"));
+        assert!(unlimited.contains("--disable-sync"));
+        assert!(unlimited.contains("--disable-breakpad"));
+        assert!(!unlimited.contains("--renderer-process-limit"));
+        assert!(!unlimited.contains("--disable-renderer-backgrounding"));
+        assert!(!unlimited.contains("--disable-gpu"));
+
+        let limited = build_memory_browser_args(2);
+        assert!(limited.contains("--renderer-process-limit=2"));
+
+        let clamped_low = build_memory_browser_args(1);
+        assert!(clamped_low.contains("--renderer-process-limit=2"));
+    }
+}

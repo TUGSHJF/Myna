@@ -1,8 +1,13 @@
+pub mod autocomplete;
+pub mod bookmarks_popup;
+pub mod downloads_bar;
 pub mod draw;
 pub mod extension_popup_window;
 pub mod extensions_dialog;
 pub mod extensions_popup;
+pub mod memory_popup;
 pub mod popup_menu;
+#[allow(dead_code)]
 pub mod settings_dialog;
 pub mod tab_bar;
 pub mod theme;
@@ -20,12 +25,15 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, MessageBoxW, PostMessageW, MB_ICONINFORMATION, MB_OK, WM_COMMAND,
+    GetClassLongPtrW, GetClientRect, MessageBoxW, PostMessageW, SendMessageW, GCLP_HICON,
+    GCLP_HICONSM, HICON, ICON_BIG, ICON_SMALL, MB_ICONINFORMATION, MB_OK, WM_COMMAND, WM_GETICON,
+    WM_SETICON,
 };
 
 use crate::config::Theme;
 use crate::util::to_wide;
 use crate::webview::BrowserWebView;
+use downloads_bar::{DownloadsBar, DOWNLOADS_BAR_HEIGHT};
 use draw::GraphicsCanvas;
 use popup_menu::PopupMenu;
 use tab_bar::TabBar;
@@ -38,6 +46,9 @@ use toolbar::Toolbar;
 
 pub const ID_MENU_NEW_TAB: u32 = 2005;
 pub const ID_MENU_NEW_PRIVATE: u32 = 2001;
+pub const ID_MENU_BOOKMARKS: u32 = 2007;
+pub const ID_MENU_HISTORY: u32 = 2008;
+pub const ID_MENU_DOWNLOADS: u32 = 2009;
 pub const ID_MENU_SETTINGS: u32 = 2002;
 pub const ID_MENU_EXTENSIONS: u32 = 2006;
 pub const ID_MENU_ABOUT: u32 = 2003;
@@ -46,6 +57,7 @@ pub const ID_MENU_EXIT: u32 = 2004;
 pub struct Ui {
     pub tab_bar: TabBar,
     pub toolbar: Toolbar,
+    pub downloads_bar: DownloadsBar,
     font: HFONT,
     dpi: u32,
     theme: ThemeResources,
@@ -58,10 +70,12 @@ impl Ui {
         let effective = resolve_effective_theme(theme_setting);
         let tab_bar = TabBar::create(parent, dpi, effective)?;
         let toolbar = Toolbar::create(parent, font, effective)?;
+        let downloads_bar = DownloadsBar::create(parent, dpi, effective)?;
         let theme = ThemeResources::new(effective);
         let ui = Self {
             tab_bar,
             toolbar,
+            downloads_bar,
             font,
             dpi,
             theme,
@@ -91,6 +105,7 @@ impl Ui {
         apply_rounded_window_corners(parent);
         self.tab_bar.apply_theme(self.theme.effective);
         self.toolbar.apply_theme(self.theme.effective);
+        self.downloads_bar.apply_theme(self.theme.effective);
     }
 
     pub fn erase_background(&self, parent: HWND, hdc: HDC) -> LRESULT {
@@ -141,9 +156,11 @@ impl Ui {
         let height = (rect.bottom - rect.top).max(0);
         let tab_bar_height = self.tab_bar.layout(0, width, self.dpi);
         let toolbar_height = self.toolbar.layout(tab_bar_height, width, self.dpi);
+        let bottom_height = self.downloads_bar.layout_bottom(width, height, self.dpi);
         let chrome_height = tab_bar_height + toolbar_height;
+        let web_bottom = (height - bottom_height).max(chrome_height);
         if let Some(wv) = webview {
-            wv.set_bounds(0, chrome_height, width, height.max(chrome_height));
+            wv.set_bounds(0, chrome_height, width, web_bottom);
         }
     }
 
@@ -154,12 +171,17 @@ impl Ui {
         let height = (rect.bottom - rect.top).max(0);
         let tab_h = (tab_bar::TAB_BAR_HEIGHT * self.dpi as i32) / 96;
         let toolbar_h = (56 * self.dpi as i32) / 96;
+        let bottom_h = if self.downloads_bar.is_visible() {
+            ((DOWNLOADS_BAR_HEIGHT as f32) * (self.dpi as f32 / 96.0)).round() as i32
+        } else {
+            0
+        };
         let chrome_height = tab_h + toolbar_h;
         RECT {
             left: 0,
             top: chrome_height,
             right: width,
-            bottom: height.max(chrome_height),
+            bottom: (height - bottom_h).max(chrome_height),
         }
     }
 
@@ -207,8 +229,8 @@ pub fn window_dpi(hwnd: HWND) -> u32 {
 }
 
 pub fn create_ui_font(dpi: u32) -> HFONT {
-    // 10pt typographic height scaled by DPI; prefer Segoe UI Variable Text on Win11.
-    let height = -((15 * dpi as i32) / 96);
+    // 10.5pt typographic height scaled by DPI; prefer Segoe UI Variable Text on Win11.
+    let height = -((16 * dpi as i32) / 96);
     let face_name = if has_font_family("Segoe UI Variable Text") {
         "Segoe UI Variable Text"
     } else {
@@ -272,4 +294,29 @@ unsafe extern "system" fn enum_font_family_proc(
         unsafe { *found = true };
     }
     0
+}
+
+/// Propagates `ICON_SMALL` and `ICON_BIG` from `owner` to secondary top-level/owned windows.
+pub fn apply_owner_window_icons(owner: HWND, target: HWND) {
+    if owner.0.is_null() || target.0.is_null() {
+        return;
+    }
+    for (icon_kind, class_idx) in [(ICON_BIG, GCLP_HICON), (ICON_SMALL, GCLP_HICONSM)] {
+        let mut hicon_raw =
+            unsafe { SendMessageW(owner, WM_GETICON, Some(WPARAM(icon_kind as usize)), None) }.0;
+        if hicon_raw == 0 {
+            hicon_raw = unsafe { GetClassLongPtrW(owner, class_idx) } as isize;
+        }
+        if hicon_raw != 0 {
+            let hicon = HICON(hicon_raw as *mut core::ffi::c_void);
+            unsafe {
+                SendMessageW(
+                    target,
+                    WM_SETICON,
+                    Some(WPARAM(icon_kind as usize)),
+                    Some(LPARAM(hicon.0 as isize)),
+                );
+            }
+        }
+    }
 }

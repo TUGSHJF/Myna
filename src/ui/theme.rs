@@ -136,18 +136,6 @@ pub fn apply_title_bar_dark_mode(hwnd: HWND, dark: bool) {
             std::mem::size_of::<BOOL>() as u32,
         )
     };
-    let _ = unsafe { InvalidateRect(Some(hwnd), None, true) };
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    };
 }
 
 pub fn apply_window_dwm_frame(hwnd: HWND, rounded: bool) {
@@ -200,4 +188,27 @@ pub fn apply_control_dark_mode(hwnd: HWND, dark: bool) {
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_resource_transitions_toggle_repeatedly_without_panic() {
+        let initial = ThemeResources::new(resolve_effective_theme(Theme::System));
+        assert!(!initial.bg_brush.0.is_null());
+        for next in [
+            EffectiveTheme::Dark,
+            EffectiveTheme::Light,
+            EffectiveTheme::Dark,
+            EffectiveTheme::Light,
+            EffectiveTheme::Dark,
+        ] {
+            let current = ThemeResources::new(next);
+            assert_eq!(current.effective, next);
+            assert!(!current.bg_brush.0.is_null());
+            assert!(!current.edit_brush.0.is_null());
+        }
+    }
 }

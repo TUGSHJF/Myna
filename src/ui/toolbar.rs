@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Once;
@@ -17,21 +17,22 @@ use windows::Win32::UI::Controls::{
     TTM_DELTOOLW, TTM_NEWTOOLRECTW, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_RETURN,
+    GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, GetWindowLongPtrW, IsZoomed,
-    KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetTimer,
-    SetWindowLongPtrW, GWLP_USERDATA, HMENU, HTCLIENT, HTTRANSPARENT, IDC_ARROW, WM_APP, WM_CHAR,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetMessageTime, GetParent, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowTextLengthW, IsZoomed, KillTimer, LoadCursorW, MoveWindow,
+    PostMessageW, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, EN_CHANGE,
+    GWLP_USERDATA, HMENU, HTCLIENT, HTTRANSPARENT, IDC_ARROW, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
+    WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
-use crate::extensions::{resolve_extension_icon_path, ExtensionEntry};
+use crate::extensions::{deduplicate_extensions, resolve_extension_icon_path, ExtensionEntry};
 use crate::ui::draw::{CachedBitmap, Glyph, GraphicsCanvas};
 use crate::ui::theme::EffectiveTheme;
 use crate::ui::theme_palette::{argb_to_colorref, lerp_argb, palette_for, scale_alpha};
@@ -46,14 +47,18 @@ pub const ID_BTN_STOP: u16 = 1005;
 pub const ID_EDIT_ADDRESS: u16 = 1006;
 pub const ID_BTN_MENU: u16 = 1007;
 pub const ID_BTN_EXTENSIONS: u16 = 1008;
+pub const ID_BTN_MEMORY: u16 = 1009;
+pub const ID_BTN_BOOKMARK: u16 = 1010;
 pub const ID_BTN_PINNED_BASE: u16 = 1100; // 1100..=1105
 pub const ID_BTN_PINNED_OVERFLOW: u16 = 1110;
 pub const ID_BTN_PINNED_CTX_BASE: u16 = 1120; // 1120..=1125
 pub const MAX_PINNED_SLOTS: usize = 6;
 const PINNED_TOOLTIP_UID_BASE: usize = 100;
+const STAR_TOOLTIP_UID: usize = 99;
 
 pub const WM_APP_NAVIGATE: u32 = WM_APP + 1;
 pub const WM_APP_FOCUS_ADDRESS: u32 = WM_APP + 2;
+pub const WM_APP_ADDRESS_CHANGED: u32 = WM_APP + 3;
 
 const ADDRESS_SUBCLASS_ID: usize = 1;
 const ES_AUTOHSCROLL_STYLE: u32 = 0x0080;
@@ -80,6 +85,7 @@ struct ButtonItem {
 enum ToolbarHit {
     Fixed(usize),
     Pinned(usize),
+    Star,
 }
 
 struct PinnedSlot {
@@ -106,6 +112,10 @@ struct ToolbarState {
     pill_rect: [f32; 4],
     actions_island_rect: [f32; 4],
     lock_pos: [f32; 3],
+    star_rect: [f32; 4],
+    is_bookmarked: bool,
+    star_hover_alpha: f32,
+    star_tooltip_text: Vec<u16>,
     buttons: [ButtonItem; BUTTON_COUNT],
     pinned_slots: Vec<PinnedSlot>,
     icon_cache: HashMap<String, Option<CachedBitmap>>,
@@ -116,6 +126,7 @@ struct ToolbarState {
     hover_alpha: [f32; BUTTON_COUNT],
     pinned_hover_alpha: [f32; MAX_PINNED_SLOTS],
     tracking_mouse: bool,
+    suppress_edit_change: bool,
     nav_state: NavigationState,
 }
 
@@ -195,6 +206,10 @@ impl ToolbarState {
             pill_rect: [0.0; 4],
             actions_island_rect: [0.0; 4],
             lock_pos: [0.0; 3],
+            star_rect: [0.0; 4],
+            is_bookmarked: false,
+            star_hover_alpha: 0.0,
+            star_tooltip_text: to_wide("Add bookmark (Ctrl+D)"),
             buttons,
             pinned_slots: Vec::new(),
             icon_cache: HashMap::new(),
@@ -205,12 +220,14 @@ impl ToolbarState {
             hover_alpha: [0.0; BUTTON_COUNT],
             pinned_hover_alpha: [0.0; MAX_PINNED_SLOTS],
             tracking_mouse: false,
+            suppress_edit_change: false,
             nav_state: NavigationState::default(),
         }
     }
 
     fn set_pinned_extensions(&mut self, entries: &[ExtensionEntry]) {
-        let pinned: Vec<&ExtensionEntry> = entries.iter().filter(|e| e.pinned).collect();
+        let (deduped, _) = deduplicate_extensions(entries);
+        let pinned: Vec<&ExtensionEntry> = deduped.iter().filter(|e| e.pinned).collect();
         self.pinned_slots.clear();
 
         let (visible_entries, has_overflow) = if pinned.len() > MAX_PINNED_SLOTS {
@@ -329,8 +346,8 @@ impl ToolbarState {
             bx += btn_size + nav_gap;
         }
 
-        // Right actions island: [Puzzle] [pinned...] [☰] (34x34 each, 6px gap, 8px horizontal padding).
-        let act_pad_x = scale(8, dpi);
+        // Right actions island: [Puzzle] [pinned...] [☰].
+        let act_pad_x = scale(6, dpi);
         let act_gap = scale(6, dpi);
         let total_act_buttons = 2 + self.pinned_slots.len() as i32;
         let act_w =
@@ -349,9 +366,14 @@ impl ToolbarState {
         self.buttons[IDX_MENU].rect = [ax as f32, btn_y as f32, btn_size as f32, btn_size as f32];
         self.sync_tooltip_rect();
 
-        // Center address island: clear >=10px separation from both neighbor islands.
-        let pill_x = nav_x + nav_w + island_gap;
-        let pill_w = (act_x - island_gap - pill_x).max(min_pill_w);
+        // Center address island: cap at ~60% client width ([380px, 720px] @ 96 DPI), centered between islands.
+        let avail_x = nav_x + nav_w + island_gap;
+        let avail_w = (act_x - island_gap - avail_x).max(min_pill_w);
+        let min_cap = scale(380, dpi);
+        let max_cap = scale(720, dpi);
+        let desired_cap = ((client_width as f32 * 0.60).round() as i32).clamp(min_cap, max_cap);
+        let pill_w = avail_w.min(desired_cap);
+        let pill_x = avail_x + (avail_w - pill_w) / 2;
         self.pill_rect = [
             pill_x as f32,
             pad_top as f32,
@@ -364,13 +386,58 @@ impl ToolbarState {
         let lock_y = pad_top as f32 + (island_h as f32 - lock_size) * 0.5;
         self.lock_pos = [lock_x, lock_y, lock_size];
 
+        let star_size = scale(30, dpi);
+        let star_x = pill_x + pill_w - scale(8, dpi) - star_size;
+        let star_y = pad_top + (island_h - star_size) / 2;
+        self.star_rect = [
+            star_x as f32,
+            star_y as f32,
+            star_size as f32,
+            star_size as f32,
+        ];
+        self.sync_star_tooltip_rect();
+
         let edit_x = pill_x + scale(40, dpi);
-        let edit_w = (pill_w - scale(54, dpi)).max(scale(60, dpi));
-        let edit_h = scale(19, dpi);
+        let edit_w = (star_x - scale(6, dpi) - edit_x).max(scale(60, dpi));
+        let edit_h = scale(20, dpi);
         let edit_y = pad_top + (island_h - edit_h) / 2 + scale(1, dpi);
         let _ = unsafe { MoveWindow(self.address_bar, edit_x, edit_y, edit_w, edit_h, true) };
 
         toolbar_height
+    }
+
+    fn sync_star_tooltip_rect(&self) {
+        if self.tooltip.0.is_null() {
+            return;
+        }
+        let [sx, sy, sw, sh] = self.star_rect;
+        let ti = TTTOOLINFOW {
+            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+            hwnd: self.toolbar_hwnd,
+            uId: STAR_TOOLTIP_UID,
+            rect: RECT {
+                left: sx.round() as i32,
+                top: sy.round() as i32,
+                right: (sx + sw).round() as i32,
+                bottom: (sy + sh).round() as i32,
+            },
+            lpszText: PWSTR(self.star_tooltip_text.as_ptr() as *mut u16),
+            ..Default::default()
+        };
+        unsafe {
+            SendMessageW(
+                self.tooltip,
+                TTM_NEWTOOLRECTW,
+                Some(WPARAM(0)),
+                Some(LPARAM(&ti as *const TTTOOLINFOW as isize)),
+            );
+            SendMessageW(
+                self.tooltip,
+                windows::Win32::UI::Controls::TTM_UPDATETIPTEXTW,
+                Some(WPARAM(0)),
+                Some(LPARAM(&ti as *const TTTOOLINFOW as isize)),
+            );
+        }
     }
 
     fn sync_tooltip_rect(&self) {
@@ -460,6 +527,10 @@ impl ToolbarState {
     }
 
     fn hit_test_button(&self, x: f32, y: f32) -> Option<ToolbarHit> {
+        let [sx, sy, sw, sh] = self.star_rect;
+        if sw > 0.0 && x >= sx && x <= sx + sw && y >= sy && y <= sy + sh {
+            return Some(ToolbarHit::Star);
+        }
         for (i, btn) in self.buttons.iter().enumerate() {
             if !btn.enabled {
                 continue;
@@ -536,6 +607,20 @@ impl ToolbarState {
                 animating = true;
             }
         }
+        let star_target = if self.hovered == Some(ToolbarHit::Star) {
+            1.0
+        } else {
+            0.0
+        };
+        if (self.star_hover_alpha - star_target).abs() <= HOVER_STEP {
+            self.star_hover_alpha = star_target;
+        } else if self.star_hover_alpha < star_target {
+            self.star_hover_alpha = (self.star_hover_alpha + HOVER_STEP).min(1.0);
+            animating = true;
+        } else {
+            self.star_hover_alpha = (self.star_hover_alpha - HOVER_STEP).max(0.0);
+            animating = true;
+        }
         animating
     }
 
@@ -576,17 +661,25 @@ impl ToolbarState {
         let dpi_scale = (self.dpi as f32 / 96.0).max(1.0);
         let island_radius = self.nav_island_rect[3] * 0.5;
 
-        // Full candy gradient background + soft bottom hairline border.
+        // Full candy gradient background + glass 1px top highlight + subtle 1px bottom border.
         canvas.fill_rect_gradient(
             [0.0, 0.0, width as f32, height as f32],
             &palette.toolbar_gradient,
         );
         canvas.draw_line(
             0.0,
+            0.5,
+            width as f32,
+            0.5,
+            palette.toolbar_top_highlight,
+            1.0,
+        );
+        canvas.draw_line(
+            0.0,
             height as f32 - 0.5,
             width as f32,
             height as f32 - 0.5,
-            palette.window_border,
+            palette.toolbar_bottom_border,
             1.0,
         );
 
@@ -617,11 +710,7 @@ impl ToolbarState {
                         1.25 * dpi_scale,
                     );
                 }
-                let gsize = if btn.glyph == Glyph::Puzzle {
-                    20.0 * dpi_scale
-                } else {
-                    16.0 * dpi_scale
-                };
+                let gsize = 18.0 * dpi_scale;
                 canvas.draw_glyph(
                     btn.glyph,
                     bx + (bw - gsize) * 0.5,
@@ -653,7 +742,7 @@ impl ToolbarState {
                 } else {
                     palette.icon_neutral
                 };
-                let gsize = 20.0 * dpi_scale;
+                let gsize = 18.0 * dpi_scale;
                 canvas.draw_glyph(
                     btn.glyph,
                     bx + (bw - gsize) * 0.5,
@@ -700,7 +789,7 @@ impl ToolbarState {
             } else {
                 scale_alpha(palette.icon_on_accent, opacity)
             };
-            let gsize = 20.0 * dpi_scale;
+            let gsize = 18.0 * dpi_scale;
             let gx = bx + (bw - gsize) * 0.5;
             let gy = by + (bh - gsize) * 0.5;
             if slot.is_overflow {
@@ -719,7 +808,7 @@ impl ToolbarState {
             canvas.rounded_rect_stroke(
                 [px - 1.5, py - 1.5, pw + 3.0, ph + 3.0],
                 island_radius + 1.5,
-                scale_alpha(palette.address_focus_border, 0.30),
+                scale_alpha(palette.address_focus_border, 0.38),
                 3.0 * dpi_scale,
             );
         }
@@ -735,7 +824,17 @@ impl ToolbarState {
         };
         canvas.rounded_rect_fill(self.pill_rect, island_radius, &[palette.address_bg]);
         canvas.rounded_rect_stroke(self.pill_rect, island_radius, border_color, border_width);
-        draw_island_depth(&canvas, self.pill_rect, island_radius, palette);
+        let inset = island_radius.min(pw * 0.4);
+        if pw > inset * 2.0 {
+            canvas.draw_line(
+                px + inset,
+                py + 1.25,
+                px + pw - inset,
+                py + 1.25,
+                palette.address_inner_shadow,
+                1.0,
+            );
+        }
 
         let [lx, ly, lsize] = self.lock_pos;
         let lock_color = if focused {
@@ -744,6 +843,50 @@ impl ToolbarState {
             palette.icon_neutral
         };
         canvas.draw_glyph(Glyph::Lock, lx, ly, lsize, lock_color);
+
+        // Draw right-aligned 30x30 bookmark star button inside the address pill (16x16 glyph).
+        let [sx, sy, sw, sh] = self.star_rect;
+        if sw > 0.0 {
+            let sr = sh * 0.5;
+            if self.pressed == Some(ToolbarHit::Star) {
+                canvas.rounded_rect_fill(self.star_rect, sr, &[palette.btn_pressed]);
+            } else if self.is_bookmarked {
+                canvas.rounded_rect_fill(self.star_rect, sr, &palette.accent_gradient);
+            }
+            if self.star_hover_alpha > 0.01 {
+                if !self.is_bookmarked {
+                    canvas.rounded_rect_fill(
+                        self.star_rect,
+                        sr,
+                        &[scale_alpha(palette.hover_glow, self.star_hover_alpha)],
+                    );
+                }
+                canvas.rounded_rect_stroke(
+                    [sx + 0.5, sy + 0.5, sw - 1.0, sh - 1.0],
+                    sr - 0.5,
+                    scale_alpha(palette.hover_glow, self.star_hover_alpha),
+                    1.2 * dpi_scale,
+                );
+            }
+            let star_glyph = if self.is_bookmarked {
+                "\u{2605}"
+            } else {
+                "\u{2606}"
+            };
+            let star_fg = if self.is_bookmarked {
+                palette.icon_on_accent
+            } else {
+                palette.icon_neutral
+            };
+            canvas.draw_text_styled(
+                star_glyph,
+                [sx, sy - 1.0 * dpi_scale, sw, sh + 1.0 * dpi_scale],
+                16.0 * dpi_scale,
+                star_fg,
+                false,
+                true,
+            );
+        }
     }
 }
 
@@ -892,11 +1035,21 @@ impl Toolbar {
         get_window_text(self.address_bar)
     }
 
+    pub fn address_bar_hwnd(&self) -> HWND {
+        self.address_bar
+    }
+
+    pub fn address_pill_screen_rect(&self) -> RECT {
+        self.rect_to_screen(self.state.borrow().pill_rect)
+    }
+
     pub fn set_address_text(&self, url: &str, force: bool) {
         if !force && unsafe { GetFocus() } == self.address_bar {
             return;
         }
+        self.state.borrow_mut().suppress_edit_change = true;
         set_window_text(self.address_bar, url);
+        self.state.borrow_mut().suppress_edit_change = false;
     }
 
     pub fn focus_address_bar(&self) {
@@ -907,6 +1060,28 @@ impl Toolbar {
                 EM_SETSEL,
                 Some(WPARAM(0)),
                 Some(LPARAM(-1isize)),
+            );
+        }
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+
+    /// Focuses the address bar with an empty selection (caret placed at end) when opening or
+    /// navigating to a New Tab. If `only_if_unfocused` is true, avoids disturbing existing typing.
+    pub fn focus_address_bar_at_end(&self, only_if_unfocused: bool) {
+        let has_focus = unsafe { GetFocus() } == self.address_bar;
+        if only_if_unfocused && has_focus {
+            return;
+        }
+        if !has_focus {
+            let _ = unsafe { SetFocus(Some(self.address_bar)) };
+        }
+        let len = unsafe { GetWindowTextLengthW(self.address_bar) }.max(0) as usize;
+        unsafe {
+            SendMessageW(
+                self.address_bar,
+                EM_SETSEL,
+                Some(WPARAM(len)),
+                Some(LPARAM(len as isize)),
             );
         }
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
@@ -932,6 +1107,21 @@ impl Toolbar {
     /// Returns the screen rectangle of the `☰` Menu button.
     pub fn menu_button_screen_rect(&self) -> RECT {
         self.rect_to_screen(self.state.borrow().buttons[IDX_MENU].rect)
+    }
+
+    /// Updates bookmark star button state and tooltip ("Add bookmark" / "Remove bookmark").
+    pub fn set_bookmarked(&self, bookmarked: bool) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.is_bookmarked = bookmarked;
+            s.star_tooltip_text = to_wide(if bookmarked {
+                "Remove bookmark (Ctrl+D)"
+            } else {
+                "Add bookmark (Ctrl+D)"
+            });
+            s.sync_star_tooltip_rect();
+        }
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
 
     /// Returns the screen rectangle of the Puzzle Extensions button.
@@ -1011,6 +1201,24 @@ fn create_extensions_tooltip(
             Some(LPARAM(&ti as *const TTTOOLINFOW as isize)),
         );
     }
+    let star_tip = w!("Add bookmark (Ctrl+D)");
+    let star_ti = TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_SUBCLASS | TTF_TRANSPARENT,
+        hwnd: parent,
+        uId: STAR_TOOLTIP_UID,
+        hinst: hinstance,
+        lpszText: PWSTR(star_tip.as_ptr() as *mut u16),
+        ..Default::default()
+    };
+    unsafe {
+        SendMessageW(
+            tooltip,
+            TTM_ADDTOOLW,
+            Some(WPARAM(0)),
+            Some(LPARAM(&star_ti as *const TTTOOLINFOW as isize)),
+        );
+    }
     tooltip
 }
 
@@ -1085,6 +1293,33 @@ unsafe extern "system" fn toolbar_wnd_proc(
             }
             let _ = unsafe { EndPaint(hwnd, &ps) };
             return LRESULT(0);
+        }
+        WM_COMMAND => {
+            let ctl_id = (wparam.0 & 0xFFFF) as u16;
+            let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if ctl_id == ID_EDIT_ADDRESS && notify == EN_CHANGE {
+                if let Some(state) = get_state(hwnd) {
+                    let main_hwnd = {
+                        let s = state.borrow();
+                        if s.suppress_edit_change {
+                            None
+                        } else {
+                            Some(s.main_hwnd)
+                        }
+                    };
+                    if let Some(main_hwnd) = main_hwnd {
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(main_hwnd),
+                                WM_APP_ADDRESS_CHANGED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                }
+                return LRESULT(0);
+            }
         }
         WM_CTLCOLOREDIT => {
             if let Some(state) = get_state(hwnd) {
@@ -1188,6 +1423,9 @@ unsafe extern "system" fn toolbar_wnd_proc(
                         {
                             Some((s.main_hwnd, s.pinned_slots[idx].cmd_id))
                         }
+                        (Some(ToolbarHit::Star), Some(ToolbarHit::Star)) => {
+                            Some((s.main_hwnd, ID_BTN_BOOKMARK))
+                        }
                         _ => None,
                     }
                 };
@@ -1256,6 +1494,11 @@ unsafe extern "system" fn toolbar_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+thread_local! {
+    static LAST_DBLCLICK: Cell<Option<(usize, i32, i32, i32)>> = const { Cell::new(None) };
+    static SUPPRESS_TRIPLE_UP: Cell<usize> = const { Cell::new(0) };
+}
+
 unsafe extern "system" fn address_edit_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -1265,11 +1508,12 @@ unsafe extern "system" fn address_edit_subclass_proc(
     dw_ref_data: usize,
 ) -> LRESULT {
     let main_hwnd = HWND(dw_ref_data as *mut core::ffi::c_void);
+    let hwnd_key = hwnd.0 as usize;
 
     match msg {
         WM_CHAR => {
-            if wparam.0 == '\r' as usize || wparam.0 == '\n' as usize {
-                // Suppress default Windows alert beep on single-line EDIT Enter key.
+            // Suppress Windows alert beep on Enter and Ctrl+A inside single-line EDIT.
+            if wparam.0 == '\r' as usize || wparam.0 == '\n' as usize || wparam.0 == 0x01 {
                 return LRESULT(0);
             }
         }
@@ -1281,10 +1525,63 @@ unsafe extern "system" fn address_edit_subclass_proc(
             }
             let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
             let alt = unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0;
+            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
             if ctrl && !alt && wparam.0 == usize::from(b'L') {
                 let _ = unsafe {
                     PostMessageW(Some(main_hwnd), WM_APP_FOCUS_ADDRESS, WPARAM(0), LPARAM(0))
                 };
+                return LRESULT(0);
+            }
+            if ctrl && !alt && !shift && wparam.0 == usize::from(b'A') {
+                unsafe {
+                    SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1isize)));
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let time = unsafe { GetMessageTime() };
+            LAST_DBLCLICK.with(|cell| cell.set(Some((hwnd_key, time, x, y))));
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let now = unsafe { GetMessageTime() };
+            let is_triple = LAST_DBLCLICK.with(|cell| {
+                let Some((prev_hwnd, prev_t, px, py)) = cell.get() else {
+                    return false;
+                };
+                if prev_hwnd != hwnd_key {
+                    return false;
+                }
+                let max_dt = unsafe { GetDoubleClickTime() } as i64;
+                let dt = (now as i64) - (prev_t as i64);
+                let dx_max = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) }.max(4);
+                let dy_max = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) }.max(4);
+                dt >= 0 && dt <= max_dt && (x - px).abs() <= dx_max && (y - py).abs() <= dy_max
+            });
+            if is_triple {
+                LAST_DBLCLICK.with(|cell| cell.set(None));
+                SUPPRESS_TRIPLE_UP.with(|cell| cell.set(hwnd_key));
+                let _ = unsafe { SetFocus(Some(hwnd)) };
+                unsafe {
+                    SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1isize)));
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_LBUTTONUP => {
+            let suppressed = SUPPRESS_TRIPLE_UP.with(|cell| {
+                if cell.get() == hwnd_key {
+                    cell.set(0);
+                    true
+                } else {
+                    false
+                }
+            });
+            if suppressed {
                 return LRESULT(0);
             }
         }
@@ -1294,6 +1591,11 @@ unsafe extern "system" fn address_edit_subclass_proc(
             }
         }
         WM_NCDESTROY => {
+            LAST_DBLCLICK.with(|cell| {
+                if cell.get().is_some_and(|(h, ..)| h == hwnd_key) {
+                    cell.set(None);
+                }
+            });
             let _ = unsafe {
                 RemoveWindowSubclass(hwnd, Some(address_edit_subclass_proc), uid_subclass)
             };
@@ -1327,6 +1629,9 @@ mod tests {
 
         assert!(addr_start - nav_end >= 10.0);
         assert!(act_start - addr_end >= 10.0);
+        assert!(state.pill_rect[2] <= 720.0);
+        assert_eq!(state.star_rect[2], 30.0);
+        assert_eq!(state.actions_island_rect[2], 86.0);
 
         for btn in state.buttons {
             assert_eq!(btn.rect[2], 34.0);
@@ -1375,5 +1680,64 @@ mod tests {
         assert!(state.pinned_slots[0].rect[0] > ext_right);
         let last_pinned_right = state.pinned_slots[5].rect[0] + state.pinned_slots[5].rect[2];
         assert!(state.buttons[IDX_MENU].rect[0] > last_pinned_right);
+    }
+
+    #[test]
+    fn calling_set_pinned_extensions_twice_rebuilds_without_duplicates() {
+        let mut state = ToolbarState::new(
+            HWND::default(),
+            HWND::default(),
+            HWND::default(),
+            HWND::default(),
+            EffectiveTheme::Light,
+        );
+        let entry = ExtensionEntry {
+            id: "meta-id".to_string(),
+            name: "Meta Business Suite".to_string(),
+            version: "1.0.0".to_string(),
+            enabled: true,
+            pinned: true,
+            has_popup: true,
+            has_options: false,
+            popup_path: Some("popup.html".to_string()),
+            options_path: None,
+            path: "Extensions/meta-business-suite/".to_string(),
+        };
+        let dup_entry = ExtensionEntry {
+            id: "meta-id-2".to_string(),
+            path: "Extensions/meta-business-suite-1/".to_string(),
+            ..entry.clone()
+        };
+
+        state.set_pinned_extensions(std::slice::from_ref(&entry));
+        assert_eq!(state.pinned_slots.len(), 1);
+
+        state.set_pinned_extensions(&[entry, dup_entry]);
+        assert_eq!(state.pinned_slots.len(), 1);
+        assert_eq!(state.pinned_slots[0].tooltip, "Meta Business Suite — 1.0.0");
+    }
+
+    #[test]
+    fn address_pill_caps_at_sixty_percent_and_centers_between_islands() {
+        let mut state = ToolbarState::new(
+            HWND::default(),
+            HWND::default(),
+            HWND::default(),
+            HWND::default(),
+            EffectiveTheme::Light,
+        );
+        state.update_layout(1200, 96);
+        assert_eq!(state.pill_rect[2], 720.0);
+        let nav_right = state.nav_island_rect[0] + state.nav_island_rect[2];
+        let act_left = state.actions_island_rect[0];
+        let left_gap = state.pill_rect[0] - nav_right;
+        let right_gap = act_left - (state.pill_rect[0] + state.pill_rect[2]);
+        assert!((left_gap - right_gap).abs() <= 1.0);
+
+        state.update_layout(900, 96);
+        assert_eq!(state.pill_rect[2], 540.0);
+
+        state.update_layout(1600, 96);
+        assert_eq!(state.pill_rect[2], 720.0);
     }
 }

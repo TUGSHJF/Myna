@@ -1,6 +1,4 @@
 use std::convert::Infallible;
-use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -129,12 +127,6 @@ impl ReleaseProvider for MynaReleaseProvider {
         let raw = http_get_string(&self.url, self.timeout)
             .map_err(|e| UpdateError::Network(e.to_string()))?;
         parse_manifest_str(&raw)
-    }
-
-    fn fetch_manifest_async<'a>(
-        &'a self,
-    ) -> Pin<Box<dyn Future<Output = shipup::Result<Manifest>> + Send + 'a>> {
-        Box::pin(std::future::ready(self.fetch_manifest_blocking()))
     }
 }
 

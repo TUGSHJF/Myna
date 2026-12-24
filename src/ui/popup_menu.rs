@@ -28,8 +28,8 @@ use crate::ui::draw::{Glyph, GraphicsCanvas};
 use crate::ui::theme::EffectiveTheme;
 use crate::ui::theme_palette::{palette_for, scale_alpha};
 use crate::ui::{
-    ID_MENU_ABOUT, ID_MENU_EXIT, ID_MENU_EXTENSIONS, ID_MENU_NEW_PRIVATE, ID_MENU_NEW_TAB,
-    ID_MENU_SETTINGS,
+    ID_MENU_ABOUT, ID_MENU_BOOKMARKS, ID_MENU_DOWNLOADS, ID_MENU_EXIT, ID_MENU_EXTENSIONS,
+    ID_MENU_HISTORY, ID_MENU_NEW_PRIVATE, ID_MENU_NEW_TAB, ID_MENU_SETTINGS,
 };
 
 const TIMER_HOVER_ANIM: usize = 1;
@@ -62,22 +62,46 @@ fn main_menu_rows() -> Vec<PopupRow> {
             glyph: Some(Glyph::Plus),
             label: "New Tab".to_string(),
             shortcut: "Ctrl+T",
-            divider_after: true,
+            divider_after: false,
             selected_mark: false,
         },
         PopupRow {
             id: ID_MENU_NEW_PRIVATE,
             glyph: Some(Glyph::Shield),
             label: "New Private Window".to_string(),
-            shortcut: "",
+            shortcut: "Ctrl+Shift+N",
+            divider_after: true,
+            selected_mark: false,
+        },
+        PopupRow {
+            id: ID_MENU_BOOKMARKS,
+            glyph: Some(Glyph::Pin),
+            label: "Bookmarks \u{25B6}".to_string(),
+            shortcut: "Ctrl+D",
             divider_after: false,
+            selected_mark: false,
+        },
+        PopupRow {
+            id: ID_MENU_HISTORY,
+            glyph: Some(Glyph::Search),
+            label: "History".to_string(),
+            shortcut: "Ctrl+H",
+            divider_after: false,
+            selected_mark: false,
+        },
+        PopupRow {
+            id: ID_MENU_DOWNLOADS,
+            glyph: Some(Glyph::Activity),
+            label: "Downloads".to_string(),
+            shortcut: "Ctrl+J",
+            divider_after: true,
             selected_mark: false,
         },
         PopupRow {
             id: ID_MENU_SETTINGS,
             glyph: Some(Glyph::Gear),
             label: "Settings...".to_string(),
-            shortcut: "",
+            shortcut: "Ctrl+,",
             divider_after: false,
             selected_mark: false,
         },
@@ -86,7 +110,7 @@ fn main_menu_rows() -> Vec<PopupRow> {
             glyph: Some(Glyph::Puzzle),
             label: "Extensions".to_string(),
             shortcut: "Ctrl+Shift+E",
-            divider_after: false,
+            divider_after: true,
             selected_mark: false,
         },
         PopupRow {

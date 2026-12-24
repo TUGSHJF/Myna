@@ -23,7 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::extensions::{remove_extension_files, save_extensions, ExtensionEntry};
+use crate::extensions::{
+    deduplicate_extensions, remove_extension_files, save_extensions, ExtensionEntry,
+};
 use crate::ui::draw::{Glyph, GraphicsCanvas};
 use crate::ui::popup_menu::{compute_popup_position, monitor_work_area};
 use crate::ui::theme::EffectiveTheme;
@@ -77,6 +79,7 @@ struct ExtensionsPopupState {
     dpi: u32,
     webview: Option<BrowserWebView>,
     entries: Vec<ExtensionEntry>,
+    duplicate_warning: bool,
     layout: PopupLayout,
     rows: Vec<RowRects>,
     first_visible: usize,
@@ -334,10 +337,18 @@ impl ExtensionsPopupState {
         let [hx, hy, _hw, hh] = self.layout.header_rect;
         let title_w = (self.layout.manage_header_rect[0] - hx - 8.0 * dpi_scale).max(40.0);
         canvas.draw_text_styled(
-            "Extensions",
+            if self.duplicate_warning {
+                "Extensions (dup removed)"
+            } else {
+                "Extensions"
+            },
             [hx + 6.0 * dpi_scale, hy, title_w, hh],
             13.5 * dpi_scale,
-            palette.popup_text,
+            if self.duplicate_warning {
+                palette.tab_active_border
+            } else {
+                palette.popup_text
+            },
             true,
             false,
         );
@@ -644,9 +655,16 @@ impl ExtensionsPopup {
             unsafe { RegisterClassExW(&wc) };
         });
 
+        let (deduped, removed) = deduplicate_extensions(entries);
+        let had_duplicates = !removed.is_empty();
+        if had_duplicates {
+            *entries = deduped.clone();
+            let _ = save_extensions(&deduped);
+        }
+
         let work = monitor_work_area(parent);
         let (layout, visible_capacity) =
-            compute_popup_layout(anchor_rect, entries.len(), work, dpi);
+            compute_popup_layout(anchor_rect, deduped.len(), work, dpi);
 
         let Ok(popup) = (unsafe {
             CreateWindowExW(
@@ -672,7 +690,8 @@ impl ExtensionsPopup {
             effective,
             dpi,
             webview,
-            entries: entries.clone(),
+            entries: deduped,
+            duplicate_warning: had_duplicates,
             layout,
             rows: Vec::new(),
             first_visible: 0,
@@ -848,6 +867,7 @@ fn handle_toggle_row(state: &Rc<RefCell<ExtensionsPopupState>>, idx: usize) {
             entry.enabled = new_enabled;
         }
         let _ = save_extensions(&s.entries);
+        s.duplicate_warning = false;
     }
     s.render();
 }
@@ -879,6 +899,7 @@ fn handle_remove_row(state: &Rc<RefCell<ExtensionsPopupState>>, idx: usize) {
         s.hovered = None;
         s.recompute_rows();
         let _ = save_extensions(&s.entries);
+        s.duplicate_warning = false;
     }
     s.render();
 }
@@ -1028,6 +1049,7 @@ unsafe extern "system" fn ext_popup_wnd_proc(
                                 if let Some(entry) = s.entries.get_mut(idx) {
                                     entry.pinned = !entry.pinned;
                                     let _ = save_extensions(&s.entries);
+                                    s.duplicate_warning = false;
                                     true
                                 } else {
                                     false

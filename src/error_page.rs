@@ -89,14 +89,48 @@ pub fn describe_web_error(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> (&'static st
     }
 }
 
+/// Maximum byte length allowed for HTML passed to `ICoreWebView2::NavigateToString`.
+pub const MAX_ERROR_PAGE_BYTES: usize = 512 * 1024;
+const MAX_DISPLAY_URL_CHARS: usize = 4096;
+
+/// Minimal guaranteed-valid fallback HTML if error-page validation ever fails.
+pub const MINIMAL_ERROR_HTML: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Can't reach this page</title></head><body style=\"font-family:Segoe UI,sans-serif;padding:32px\"><h1>Can't reach this page</h1><p>This page could not be loaded.</p><button type=\"button\" onclick=\"window.chrome.webview.postMessage('retry')\">Retry</button></body></html>";
+
+/// Validates that generated error HTML is valid UTF-8 (enforced by `&str`), non-empty,
+/// contains no interior null bytes (`\0`), and fits within `MAX_ERROR_PAGE_BYTES`.
+pub fn validate_error_html(html: &str) -> Result<&str, &'static str> {
+    if html.trim().is_empty() {
+        return Err("error HTML is empty");
+    }
+    if html.as_bytes().contains(&0) {
+        return Err("error HTML contains null bytes");
+    }
+    if html.len() > MAX_ERROR_PAGE_BYTES {
+        return Err("error HTML exceeds 512 KB limit");
+    }
+    Ok(html)
+}
+
 /// Renders a self-contained UTF-8 HTML error page with a Retry button.
 pub fn render_error_page(failed_url: &str, status: COREWEBVIEW2_WEB_ERROR_STATUS) -> String {
     let (description, code_name) = describe_web_error(status);
-    let escaped_url = escape_html(failed_url);
+    let sanitized_url: String = failed_url
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DISPLAY_URL_CHARS)
+        .collect();
+    let display_url = if sanitized_url.is_empty() {
+        "(unknown URL)".to_string()
+    } else if failed_url.chars().count() > MAX_DISPLAY_URL_CHARS {
+        format!("{sanitized_url}...")
+    } else {
+        sanitized_url
+    };
+    let escaped_url = escape_html(&display_url);
     let escaped_desc = escape_html(description);
     let escaped_code = escape_html(code_name);
 
-    format!(
+    let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -193,7 +227,12 @@ pub fn render_error_page(failed_url: &str, status: COREWEBVIEW2_WEB_ERROR_STATUS
   </main>
 </body>
 </html>"#
-    )
+    );
+    if validate_error_html(&html).is_ok() {
+        html
+    } else {
+        MINIMAL_ERROR_HTML.to_string()
+    }
 }
 
 fn escape_html(input: &str) -> String {
@@ -225,5 +264,19 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"));
         assert!(html.contains("HOST_NAME_NOT_RESOLVED"));
         assert!(html.contains("window.chrome.webview.postMessage('retry')"));
+    }
+
+    #[test]
+    fn validates_error_html_and_truncates_oversized_or_null_urls() {
+        assert!(validate_error_html("").is_err());
+        assert!(validate_error_html("<html>\0</html>").is_err());
+        let huge = "a".repeat(MAX_ERROR_PAGE_BYTES + 1);
+        assert!(validate_error_html(&huge).is_err());
+        assert!(validate_error_html(MINIMAL_ERROR_HTML).is_ok());
+
+        let dirty_url = format!("https://bad\0.invalid/{}", "x".repeat(6000));
+        let rendered = render_error_page(&dirty_url, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT);
+        assert!(validate_error_html(&rendered).is_ok());
+        assert!(rendered.contains("..."));
     }
 }

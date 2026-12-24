@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::webview_user_data_dir;
+use crate::ui::apply_owner_window_icons;
 use crate::ui::draw::GraphicsCanvas;
 use crate::ui::popup_menu::{compute_popup_position, monitor_work_area};
 use crate::ui::theme::{apply_title_bar_dark_mode, apply_window_dwm_frame, EffectiveTheme};
@@ -97,6 +98,7 @@ impl ExtensionPopupWindow {
 
         apply_title_bar_dark_mode(hwnd, effective.is_dark());
         apply_window_dwm_frame(hwnd, true);
+        apply_owner_window_icons(owner, hwnd);
 
         let inner = Rc::new(OverlayInner {
             hwnd,
@@ -142,6 +144,7 @@ impl ExtensionPopupWindow {
             on_url_changed: Rc::new(|_| {}),
             on_title_changed: Rc::new(|_| {}),
             on_state_changed: Rc::new(|_| {}),
+            on_navigation_completed: None,
             on_navigation_failed: Rc::new(|_, _| {}),
             on_web_message: Rc::new(|_| {}),
             on_focus_address_bar: Rc::new(|| {}),
@@ -152,6 +155,9 @@ impl ExtensionPopupWindow {
                     }
                 }
             }),
+            on_download_starting: None,
+            on_download_progress: None,
+            on_download_state: None,
             on_got_focus: None,
             on_lost_focus: Some(Rc::new(move || {
                 if let Some(overlay) = inner_lost.upgrade() {

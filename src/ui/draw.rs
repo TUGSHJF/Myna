@@ -51,6 +51,10 @@ pub enum Glyph {
     Puzzle,
     Check,
     Pin,
+    Globe,
+    Search,
+    Activity,
+    Moon,
 }
 
 /// Process-lifetime guard for GDI+ startup and shutdown.
@@ -749,6 +753,66 @@ fn draw_glyph_gfx(gfx: *mut GpGraphics, glyph: Glyph, x: f32, y: f32, size: f32,
                     x + s * 0.80,
                     y + s * 0.28,
                 );
+            }
+            Glyph::Globe => {
+                let d = s * 0.68;
+                let gx = x + s * 0.16;
+                let gy = y + s * 0.16;
+                GdipDrawEllipse(gfx, pen, gx, gy, d, d);
+                GdipDrawEllipse(gfx, pen, x + s * 0.34, gy, s * 0.32, d);
+                GdipDrawLine(gfx, pen, gx + s * 0.03, cy, gx + d - s * 0.03, cy);
+            }
+            Glyph::Search => {
+                let d = s * 0.48;
+                GdipDrawEllipse(gfx, pen, x + s * 0.16, y + s * 0.16, d, d);
+                GdipDrawLine(
+                    gfx,
+                    pen,
+                    x + s * 0.57,
+                    y + s * 0.57,
+                    x + s * 0.84,
+                    y + s * 0.84,
+                );
+            }
+            Glyph::Activity => {
+                GdipDrawLine(gfx, pen, x + s * 0.10, cy, x + s * 0.28, cy);
+                GdipDrawLine(gfx, pen, x + s * 0.28, cy, x + s * 0.40, y + s * 0.22);
+                GdipDrawLine(
+                    gfx,
+                    pen,
+                    x + s * 0.40,
+                    y + s * 0.22,
+                    x + s * 0.58,
+                    y + s * 0.78,
+                );
+                GdipDrawLine(gfx, pen, x + s * 0.58, y + s * 0.78, x + s * 0.70, cy);
+                GdipDrawLine(gfx, pen, x + s * 0.70, cy, x + s * 0.90, cy);
+            }
+            Glyph::Moon => {
+                let mut path = ptr::null_mut();
+                if GdipCreatePath(FillModeAlternate, &mut path) == GdipOk && !path.is_null() {
+                    GdipAddPathArc(
+                        path,
+                        x + s * 0.16,
+                        y + s * 0.14,
+                        s * 0.70,
+                        s * 0.72,
+                        45.0,
+                        250.0,
+                    );
+                    GdipAddPathArc(
+                        path,
+                        x + s * 0.34,
+                        y + s * 0.18,
+                        s * 0.50,
+                        s * 0.54,
+                        285.0,
+                        -180.0,
+                    );
+                    GdipClosePathFigure(path);
+                    GdipDrawPath(gfx, pen, path);
+                    GdipDeletePath(path);
+                }
             }
             Glyph::Pin => {
                 if let Some(path) = pin_head_path(x, y, s) {

@@ -33,6 +33,7 @@ use crate::extensions::{
     install_from_crx, install_from_folder, remove_extension_files, resolve_extension_dir,
     save_extensions, ExtensionEntry,
 };
+use crate::ui::apply_owner_window_icons;
 use crate::ui::draw::{Glyph, GraphicsCanvas};
 use crate::ui::popup_menu::monitor_work_area;
 use crate::ui::theme::{apply_title_bar_dark_mode, apply_window_dwm_frame, EffectiveTheme};
@@ -614,6 +615,7 @@ pub fn show_extensions_dialog(
 
     apply_title_bar_dark_mode(dlg, effective.is_dark());
     apply_window_dwm_frame(dlg, true);
+    apply_owner_window_icons(owner, dlg);
 
     let mut initial_state = ExtensionsDialogState {
         dlg,

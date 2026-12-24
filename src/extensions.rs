@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -53,17 +53,275 @@ pub fn resolve_extension_dir(entry: &ExtensionEntry) -> Result<PathBuf> {
     }
 }
 
-/// Loads `%APPDATA%\MyBrowser\extensions.json`, returning an empty list if absent.
+/// Deduplicates extension entries by WebView2 `id`, canonicalized `path`, and `(name, version)`,
+/// preferring `pinned = true` (then later/enabled entries) and returning `(deduped, removed)`.
+pub fn deduplicate_extensions(
+    entries: &[ExtensionEntry],
+) -> (Vec<ExtensionEntry>, Vec<ExtensionEntry>) {
+    deduplicate_extensions_with_root(entries, extensions_storage_dir().ok().as_deref())
+}
+
+fn normalized_entry_path_key(entry: &ExtensionEntry, storage_root: Option<&Path>) -> String {
+    let resolved = if Path::new(&entry.path).is_absolute() {
+        Some(PathBuf::from(&entry.path))
+    } else {
+        storage_root
+            .and_then(|root| root.parent())
+            .map(|parent| parent.join(&entry.path))
+            .or_else(|| resolve_extension_dir(entry).ok())
+    };
+    if let Some(p) = resolved {
+        if let Ok(canon) = fs::canonicalize(&p) {
+            return canon.to_string_lossy().to_ascii_lowercase();
+        }
+        return p
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+    }
+    entry
+        .path
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn normalized_name_version_key(name: &str, version: &str) -> (String, String) {
+    (
+        name.trim().to_ascii_lowercase(),
+        version.trim().to_ascii_lowercase(),
+    )
+}
+
+fn entry_is_valid_on_disk(entry: &ExtensionEntry, storage_root: Option<&Path>) -> bool {
+    let dir = if Path::new(&entry.path).is_absolute() {
+        PathBuf::from(&entry.path)
+    } else if let Some(parent) = storage_root.and_then(|r| r.parent()) {
+        parent.join(&entry.path)
+    } else if let Ok(d) = resolve_extension_dir(entry) {
+        d
+    } else {
+        return false;
+    };
+    dir.join("manifest.json").is_file()
+}
+
+fn should_replace_existing_entry(
+    existing: &ExtensionEntry,
+    candidate: &ExtensionEntry,
+    storage_root: Option<&Path>,
+) -> bool {
+    if candidate.pinned != existing.pinned {
+        return candidate.pinned;
+    }
+    let cand_valid = entry_is_valid_on_disk(candidate, storage_root);
+    let exist_valid = entry_is_valid_on_disk(existing, storage_root);
+    if cand_valid != exist_valid {
+        return cand_valid;
+    }
+    if candidate.enabled != existing.enabled {
+        return candidate.enabled;
+    }
+    // Prefer the newer entry when both have equal priority flags.
+    true
+}
+
+fn merge_kept_entry_flags(kept: &mut ExtensionEntry, dropped: &ExtensionEntry) {
+    kept.pinned |= dropped.pinned;
+    kept.enabled |= dropped.enabled;
+    if kept.id.is_empty() && !dropped.id.is_empty() {
+        kept.id = dropped.id.clone();
+    }
+    if !kept.has_popup && dropped.has_popup {
+        kept.has_popup = dropped.has_popup;
+        kept.popup_path = dropped.popup_path.clone();
+    }
+    if !kept.has_options && dropped.has_options {
+        kept.has_options = dropped.has_options;
+        kept.options_path = dropped.options_path.clone();
+    }
+}
+
+fn deduplicate_extensions_with_root(
+    entries: &[ExtensionEntry],
+    storage_root: Option<&Path>,
+) -> (Vec<ExtensionEntry>, Vec<ExtensionEntry>) {
+    let mut kept: Vec<ExtensionEntry> = Vec::with_capacity(entries.len());
+    let mut removed: Vec<ExtensionEntry> = Vec::new();
+
+    for cand in entries {
+        let cand_id = cand.id.trim().to_ascii_lowercase();
+        let cand_path = normalized_entry_path_key(cand, storage_root);
+        let cand_nv = normalized_name_version_key(&cand.name, &cand.version);
+
+        let dup_idx = kept.iter().position(|cur| {
+            let cur_id = cur.id.trim().to_ascii_lowercase();
+            let same_id = !cand_id.is_empty() && !cur_id.is_empty() && cur_id == cand_id;
+            let same_path =
+                !cand_path.is_empty() && cand_path == normalized_entry_path_key(cur, storage_root);
+            let same_nv = !cand_nv.0.is_empty()
+                && cand_nv == normalized_name_version_key(&cur.name, &cur.version);
+            same_id || same_path || same_nv
+        });
+
+        if let Some(idx) = dup_idx {
+            let replace = should_replace_existing_entry(&kept[idx], cand, storage_root);
+            if replace {
+                let mut new_kept = cand.clone();
+                let old = std::mem::replace(&mut kept[idx], cand.clone());
+                merge_kept_entry_flags(&mut new_kept, &old);
+                kept[idx] = new_kept;
+                removed.push(old);
+            } else {
+                merge_kept_entry_flags(&mut kept[idx], cand);
+                removed.push(cand.clone());
+            }
+        } else {
+            kept.push(cand.clone());
+        }
+    }
+
+    (kept, removed)
+}
+
+/// Removes any unpacked extension directories under `storage_root` that belong to a removed
+/// duplicate or are unreferenced leftovers matching an already-installed `(name, version)`.
+fn cleanup_duplicate_extension_dirs(
+    kept: &[ExtensionEntry],
+    removed: &[ExtensionEntry],
+    storage_root: &Path,
+) -> usize {
+    let mut removed_count = 0usize;
+    let kept_paths: HashSet<String> = kept
+        .iter()
+        .map(|e| normalized_entry_path_key(e, Some(storage_root)))
+        .collect();
+    let kept_nvs: HashSet<(String, String)> = kept
+        .iter()
+        .map(|e| normalized_name_version_key(&e.name, &e.version))
+        .collect();
+
+    for dup in removed {
+        let dup_path_key = normalized_entry_path_key(dup, Some(storage_root));
+        if kept_paths.contains(&dup_path_key) {
+            continue;
+        }
+        let dir = if Path::new(&dup.path).is_absolute() {
+            PathBuf::from(&dup.path)
+        } else if let Some(parent) = storage_root.parent() {
+            parent.join(&dup.path)
+        } else {
+            continue;
+        };
+        if dir.exists() && remove_extension_dir_safe(&dir, storage_root).is_ok() {
+            removed_count += 1;
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[myna::ext] removed duplicate extension folder {}",
+                dir.display()
+            );
+        }
+    }
+
+    if let Ok(read_dir) = fs::read_dir(storage_root) {
+        for item in read_dir.flatten() {
+            let path = item.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let key = fs::canonicalize(&path)
+                .unwrap_or_else(|_| path.clone())
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if kept_paths.contains(&key) {
+                continue;
+            }
+            if let Ok(meta) = read_chrome_manifest_meta(&path) {
+                let nv = normalized_name_version_key(&meta.name, &meta.version);
+                if kept_nvs.contains(&nv) && remove_extension_dir_safe(&path, storage_root).is_ok()
+                {
+                    removed_count += 1;
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "[myna::ext] removed orphaned duplicate folder {} ({} v{})",
+                        path.display(),
+                        meta.name,
+                        meta.version
+                    );
+                }
+            }
+        }
+    }
+
+    removed_count
+}
+
+/// One-time startup deduplication and cleanup for `%APPDATA%\MyBrowser\extensions.json`
+/// and `%LOCALAPPDATA%\MyBrowser\WebView2\Extensions\`.
+pub fn deduplicate_and_cleanup_extensions() -> Result<Vec<ExtensionEntry>> {
+    let manifest_path = extensions_manifest_path()?;
+    let storage_root = extensions_storage_dir()?;
+    deduplicate_and_cleanup_extensions_in(&manifest_path, &storage_root)
+}
+
+fn deduplicate_and_cleanup_extensions_in(
+    manifest_path: &Path,
+    storage_root: &Path,
+) -> Result<Vec<ExtensionEntry>> {
+    let mut raw_entries = load_extensions_from(manifest_path)?;
+    for entry in &mut raw_entries {
+        enrich_entry_metadata_if_missing_in(entry, storage_root);
+    }
+    let (deduped, removed) = deduplicate_extensions_with_root(&raw_entries, Some(storage_root));
+    if !removed.is_empty() {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[myna::ext] deduplicated extensions.json: removed {} duplicate entry/entries",
+            removed.len()
+        );
+        save_extensions_to(manifest_path, &deduped)?;
+    }
+    let cleaned_dirs = cleanup_duplicate_extension_dirs(&deduped, &removed, storage_root);
+    if cleaned_dirs > 0 {
+        #[cfg(debug_assertions)]
+        eprintln!("[myna::ext] cleaned up {cleaned_dirs} duplicate unpacked extension folder(s)");
+    }
+    Ok(deduped)
+}
+
+/// Loads `%APPDATA%\MyBrowser\extensions.json` and automatically deduplicates & rewrites if needed.
 pub fn load_extensions() -> Result<Vec<ExtensionEntry>> {
     let path = extensions_manifest_path()?;
+    let storage_root = extensions_storage_dir().ok();
     let mut entries = load_extensions_from(&path)?;
     for entry in &mut entries {
-        enrich_entry_metadata_if_missing(entry);
+        if let Some(root) = storage_root.as_deref() {
+            enrich_entry_metadata_if_missing_in(entry, root);
+        } else {
+            enrich_entry_metadata_if_missing(entry);
+        }
     }
-    Ok(entries)
+    let (deduped, removed) = deduplicate_extensions_with_root(&entries, storage_root.as_deref());
+    if !removed.is_empty() {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[myna::ext] load_extensions removed {} duplicate entry/entries and rewrote {}",
+            removed.len(),
+            path.display()
+        );
+        let _ = save_extensions_to(&path, &deduped);
+    }
+    Ok(deduped)
 }
 
 fn enrich_entry_metadata_if_missing(entry: &mut ExtensionEntry) {
+    if let Ok(root) = extensions_storage_dir() {
+        enrich_entry_metadata_if_missing_in(entry, &root);
+    }
+}
+
+fn enrich_entry_metadata_if_missing_in(entry: &mut ExtensionEntry, storage_root: &Path) {
     if entry.has_popup
         || entry.has_options
         || entry.popup_path.is_some()
@@ -71,7 +329,11 @@ fn enrich_entry_metadata_if_missing(entry: &mut ExtensionEntry) {
     {
         return;
     }
-    let Ok(dir) = resolve_extension_dir(entry) else {
+    let dir = if Path::new(&entry.path).is_absolute() {
+        PathBuf::from(&entry.path)
+    } else if let Some(parent) = storage_root.parent() {
+        parent.join(&entry.path)
+    } else {
         return;
     };
     if let Ok(meta) = read_chrome_manifest_meta(&dir) {
@@ -84,8 +346,12 @@ fn enrich_entry_metadata_if_missing(entry: &mut ExtensionEntry) {
 
 fn load_extensions_from(path: &Path) -> Result<Vec<ExtensionEntry>> {
     match fs::read_to_string(path) {
-        Ok(contents) => serde_json::from_str(&contents)
-            .with_context(|| format!("Failed to parse extensions manifest at {}", path.display())),
+        Ok(contents) => {
+            let clean = contents.trim_start_matches('\u{FEFF}');
+            serde_json::from_str(clean).with_context(|| {
+                format!("Failed to parse extensions manifest at {}", path.display())
+            })
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(err) => {
             Err(err).with_context(|| format!("Failed to read extensions at {}", path.display()))
@@ -93,10 +359,11 @@ fn load_extensions_from(path: &Path) -> Result<Vec<ExtensionEntry>> {
     }
 }
 
-/// Persists extensions metadata to `%APPDATA%\MyBrowser\extensions.json`.
+/// Persists deduplicated extensions metadata to `%APPDATA%\MyBrowser\extensions.json`.
 pub fn save_extensions(entries: &[ExtensionEntry]) -> Result<()> {
     let path = extensions_manifest_path()?;
-    save_extensions_to(&path, entries)
+    let (deduped, _) = deduplicate_extensions(entries);
+    save_extensions_to(&path, &deduped)
 }
 
 fn save_extensions_to(path: &Path, entries: &[ExtensionEntry]) -> Result<()> {
@@ -112,17 +379,60 @@ fn save_extensions_to(path: &Path, entries: &[ExtensionEntry]) -> Result<()> {
     Ok(())
 }
 
-/// Copies an unpacked Chrome extension folder into `%LOCALAPPDATA%\MyBrowser\WebView2\Extensions\`.
-pub fn install_from_folder(source_dir: &Path) -> Result<ExtensionEntry> {
-    let storage_root = extensions_storage_dir()?;
-    install_from_folder_into(source_dir, &storage_root)
+fn find_duplicate_install_target(
+    existing: &[ExtensionEntry],
+    meta: &ManifestMeta,
+    source_dir: Option<&Path>,
+    storage_root: &Path,
+) -> Option<ExtensionEntry> {
+    let target_nv = normalized_name_version_key(&meta.name, &meta.version);
+    let source_canon = source_dir
+        .and_then(|d| fs::canonicalize(d).ok())
+        .map(|p| p.to_string_lossy().to_ascii_lowercase());
+    existing
+        .iter()
+        .find(|e| {
+            let same_nv = normalized_name_version_key(&e.name, &e.version) == target_nv;
+            let same_path = source_canon
+                .as_deref()
+                .is_some_and(|src| src == normalized_entry_path_key(e, Some(storage_root)));
+            same_nv || same_path
+        })
+        .cloned()
 }
 
+/// Copies an unpacked Chrome extension folder into `%LOCALAPPDATA%\MyBrowser\WebView2\Extensions\`,
+/// rejecting duplicates already registered in `%APPDATA%\MyBrowser\extensions.json`.
+pub fn install_from_folder(source_dir: &Path) -> Result<ExtensionEntry> {
+    let storage_root = extensions_storage_dir()?;
+    let existing = load_extensions().unwrap_or_default();
+    install_from_folder_into_checked(source_dir, &storage_root, &existing)
+}
+
+#[allow(dead_code)]
 fn install_from_folder_into(source_dir: &Path, storage_root: &Path) -> Result<ExtensionEntry> {
+    install_from_folder_into_checked(source_dir, storage_root, &[])
+}
+
+fn install_from_folder_into_checked(
+    source_dir: &Path,
+    storage_root: &Path,
+    existing: &[ExtensionEntry],
+) -> Result<ExtensionEntry> {
     if !source_dir.is_dir() {
         bail!("Selected path is not a folder: {}", source_dir.display());
     }
     let meta = read_chrome_manifest_meta(source_dir)?;
+    if let Some(dup) =
+        find_duplicate_install_target(existing, &meta, Some(source_dir), storage_root)
+    {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[myna::ext] skipping duplicate folder install for {} v{} (existing id={})",
+            dup.name, dup.version, dup.id
+        );
+        bail!("'{}' (v{}) is already installed.", dup.name, dup.version);
+    }
     fs::create_dir_all(storage_root).with_context(|| {
         format!(
             "Failed to create extension storage {}",
@@ -150,13 +460,24 @@ fn install_from_folder_into(source_dir: &Path, storage_root: &Path) -> Result<Ex
     })
 }
 
-/// Unpacks a `.crx` (CRX3 or CRX2) file into `%LOCALAPPDATA%\MyBrowser\WebView2\Extensions\`.
+/// Unpacks a `.crx` (CRX3 or CRX2) file into `%LOCALAPPDATA%\MyBrowser\WebView2\Extensions\`,
+/// rejecting duplicates already registered in `%APPDATA%\MyBrowser\extensions.json`.
 pub fn install_from_crx(crx_path: &Path) -> Result<ExtensionEntry> {
     let storage_root = extensions_storage_dir()?;
-    install_from_crx_into(crx_path, &storage_root)
+    let existing = load_extensions().unwrap_or_default();
+    install_from_crx_into_checked(crx_path, &storage_root, &existing)
 }
 
+#[allow(dead_code)]
 fn install_from_crx_into(crx_path: &Path, storage_root: &Path) -> Result<ExtensionEntry> {
+    install_from_crx_into_checked(crx_path, storage_root, &[])
+}
+
+fn install_from_crx_into_checked(
+    crx_path: &Path,
+    storage_root: &Path,
+    existing: &[ExtensionEntry],
+) -> Result<ExtensionEntry> {
     let bytes =
         fs::read(crx_path).with_context(|| format!("Failed to read {}", crx_path.display()))?;
     let zip_payload = extract_crx_zip_payload(&bytes)?;
@@ -187,6 +508,16 @@ fn install_from_crx_into(crx_path: &Path, storage_root: &Path) -> Result<Extensi
             return Err(err);
         }
     };
+
+    if let Some(dup) = find_duplicate_install_target(existing, &meta, None, storage_root) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[myna::ext] skipping duplicate CRX install for {} v{} (existing id={})",
+            dup.name, dup.version, dup.id
+        );
+        bail!("'{}' (v{}) is already installed.", dup.name, dup.version);
+    }
 
     let (slug, final_dir) = allocate_unique_dir(storage_root, &meta.name)?;
     if let Err(err) = fs::rename(&staging_dir, &final_dir) {
@@ -912,7 +1243,14 @@ fn inflate_raw(input: &[u8], expected_size: usize) -> Result<Vec<u8>> {
 /// Helper to merge refreshed WebView2 IDs into `entries` while keeping existing metadata.
 pub fn apply_synced_id(entries: &mut [ExtensionEntry], index: usize, wv2_id: &str, wv2_name: &str) {
     if let Some(entry) = entries.get_mut(index) {
-        if !wv2_id.is_empty() {
+        if !wv2_id.is_empty() && entry.id != wv2_id {
+            #[cfg(debug_assertions)]
+            if entry.id.len() == 32 && entry.id.chars().all(|c| c.is_ascii_lowercase()) {
+                eprintln!(
+                    "[myna::ext] warning: WebView2 ID changed for '{}' ({} -> {})",
+                    entry.name, entry.id, wv2_id
+                );
+            }
             entry.id = wv2_id.to_string();
         }
         if !wv2_name.is_empty() && entry.name.starts_with("__MSG_") {
@@ -1145,6 +1483,80 @@ mod tests {
         assert!(!legacy[0].pinned);
         assert!(!legacy[0].has_popup);
         assert!(!legacy[0].has_options);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deduplicates_entries_cleans_duplicate_folders_and_blocks_reinstall() {
+        let base = std::env::temp_dir().join(format!("myna_ext_g5_dedup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let storage = base.join("Extensions");
+        let ext_a = storage.join("meta-business");
+        let ext_b = storage.join("meta-business-1");
+        fs::create_dir_all(&ext_a).expect("mkdir a");
+        fs::create_dir_all(&ext_b).expect("mkdir b");
+        let manifest_json_body =
+            br#"{"manifest_version":3,"name":"Meta Business Suite","version":"1.0.0"}"#;
+        fs::write(ext_a.join("manifest.json"), manifest_json_body).expect("write a");
+        fs::write(ext_b.join("manifest.json"), manifest_json_body).expect("write b");
+
+        let dup_entries = vec![
+            ExtensionEntry {
+                id: "wv2id_old".to_string(),
+                name: "Meta Business Suite".to_string(),
+                version: "1.0.0".to_string(),
+                enabled: true,
+                pinned: false,
+                has_popup: false,
+                has_options: false,
+                popup_path: None,
+                options_path: None,
+                path: "Extensions/meta-business/".to_string(),
+            },
+            ExtensionEntry {
+                id: "wv2id_pinned".to_string(),
+                name: "Meta Business Suite".to_string(),
+                version: "1.0.0".to_string(),
+                enabled: true,
+                pinned: true,
+                has_popup: true,
+                has_options: false,
+                popup_path: Some("popup.html".to_string()),
+                options_path: None,
+                path: "Extensions/meta-business-1/".to_string(),
+            },
+        ];
+
+        let manifest_file = base.join("extensions.json");
+        save_extensions_to(&manifest_file, &dup_entries).expect("save dups");
+
+        let cleaned =
+            deduplicate_and_cleanup_extensions_in(&manifest_file, &storage).expect("dedup run");
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].id, "wv2id_pinned");
+        assert!(cleaned[0].pinned);
+        assert!(!ext_a.exists());
+        assert!(ext_b.exists());
+
+        let persisted = load_extensions_from(&manifest_file).expect("reload");
+        assert_eq!(persisted.len(), 1);
+
+        // Blocking re-install of same extension folder & CRX
+        let src_copy = base.join("reinstall_src");
+        fs::create_dir_all(&src_copy).expect("mkdir src_copy");
+        fs::write(src_copy.join("manifest.json"), manifest_json_body).expect("write src");
+        assert!(install_from_folder_into_checked(&src_copy, &storage, &cleaned).is_err());
+
+        let crx_zip = build_test_zip(&[("manifest.json", manifest_json_body)]);
+        let mut crx = Vec::new();
+        crx.extend_from_slice(b"Cr24");
+        crx.extend_from_slice(&3u32.to_le_bytes());
+        crx.extend_from_slice(&0u32.to_le_bytes());
+        crx.extend_from_slice(&crx_zip);
+        let crx_file = base.join("meta.crx");
+        fs::write(&crx_file, crx).expect("write crx");
+        assert!(install_from_crx_into_checked(&crx_file, &storage, &cleaned).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

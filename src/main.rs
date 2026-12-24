@@ -1,17 +1,25 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod bookmarks;
 mod config;
+mod downloads;
 mod error_page;
 mod extensions;
+mod history;
+mod history_page;
+mod memory;
 mod newtab;
+mod settings_page;
 mod ui;
 mod updater;
 mod util;
 mod webview;
 
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use windows::core::PCWSTR;
@@ -19,6 +27,12 @@ use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, UpdateWindow, HBRUSH, HDC, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::Graphics::GdiPlus::{
+    GdipCreateBitmapFromFile, GdipCreateBitmapFromScan0, GdipCreateHICONFromBitmap,
+    GdipDeleteGraphics, GdipDisposeImage, GdipDrawImageRect, GdipGetImageGraphicsContext,
+    GdipSetInterpolationMode, GpBitmap, GpGraphics, GpImage, InterpolationModeHighQualityBicubic,
+    Ok as GdipOk, PixelFormatAlpha, PixelFormatGDI, PixelFormatPAlpha,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -28,35 +42,56 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_LEFT, VK_RIGHT, VK_TAB};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_LEFT, VK_OEM_COMMA, VK_RIGHT, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateAcceleratorTableW, CreateWindowExW, DefWindowProcW, DestroyAcceleratorTable,
-    DispatchMessageW, GetAncestor, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsZoomed, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassExW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateAcceleratorW, TranslateMessage, ACCEL,
-    CW_USEDEFAULT, FALT, FCONTROL, FSHIFT, FVIRTKEY, GA_ROOT, GWLP_USERDATA, GWL_STYLE, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, MB_ICONERROR, MB_OK, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED,
-    SIZE_MINIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_MAXIMIZE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
-    WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCPAINT,
-    WM_RBUTTONDOWN, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
+    CreateAcceleratorTableW, CreateWindowExW, DefWindowProcW, DestroyAcceleratorTable, DestroyIcon,
+    DispatchMessageW, GetAncestor, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, IsIconic, IsZoomed, LoadCursorW, LoadImageW, MessageBoxW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateAcceleratorW, TranslateMessage, ACCEL, CW_USEDEFAULT, FALT, FCONTROL, FSHIFT,
+    FVIRTKEY, GA_ROOT, GWLP_USERDATA, GWL_STYLE, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONERROR, MB_OK, MINMAXINFO, MSG,
+    NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SM_CXICON, SM_CXSMICON,
+    SM_CYICON, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_MAXIMIZE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOVE,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_RBUTTONDOWN,
+    WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use app::{
-    App, ID_ACCEL_BACK, ID_ACCEL_CLOSE_TAB, ID_ACCEL_FOCUS_ADDRESS, ID_ACCEL_FORWARD,
-    ID_ACCEL_NEW_PRIVATE, ID_ACCEL_NEW_TAB, ID_ACCEL_NEXT_TAB, ID_ACCEL_PREV_TAB, ID_ACCEL_RELOAD,
-    ID_ACCEL_TAB_BASE, WM_APP_UPDATE_AVAILABLE,
+    App, PendingErrorPage, SettingsUpdateCheckResult, ID_ACCEL_BACK, ID_ACCEL_BOOKMARK,
+    ID_ACCEL_BOOKMARKS_MANAGE, ID_ACCEL_CLOSE_TAB, ID_ACCEL_DOWNLOADS, ID_ACCEL_FOCUS_ADDRESS,
+    ID_ACCEL_FORWARD, ID_ACCEL_HISTORY, ID_ACCEL_NEW_PRIVATE, ID_ACCEL_NEW_TAB, ID_ACCEL_NEXT_TAB,
+    ID_ACCEL_PREV_TAB, ID_ACCEL_RELOAD, ID_ACCEL_SETTINGS, ID_ACCEL_TAB_BASE,
+    TIMER_DOWNLOADS_AUTOHIDE, TIMER_FOCUS_NEWTAB_ADDRESS, WM_APP_MEMORY_SAVER_TICK,
+    WM_APP_MEMORY_UPDATE, WM_APP_SETTINGS_UPDATE_RESULT, WM_APP_SHOW_ERROR_PAGE,
+    WM_APP_UPDATE_AVAILABLE,
 };
 use config::Config;
+use ui::autocomplete::WM_APP_AUTOCOMPLETE_SELECT;
+use ui::downloads_bar::{
+    WM_APP_DOWNLOADS_CLEAR, WM_APP_DOWNLOADS_OPEN_FOLDER, WM_APP_DOWNLOAD_CANCEL_ITEM,
+    WM_APP_DOWNLOAD_OPEN_ITEM, WM_APP_DOWNLOAD_REVEAL_ITEM,
+};
 use ui::draw::GdiPlusGuard;
 use ui::tab_bar::{WM_APP_TAB_CLOSE, WM_APP_TAB_NEW, WM_APP_TAB_SWITCH};
-use ui::toolbar::{WM_APP_FOCUS_ADDRESS, WM_APP_NAVIGATE};
+use ui::toolbar::{WM_APP_ADDRESS_CHANGED, WM_APP_FOCUS_ADDRESS, WM_APP_NAVIGATE};
 use util::to_wide;
 
 const WINDOW_CLASS_NAME: &str = "MynaBrowserWindow";
+const PIXEL_FORMAT_32BPP_PARGB: i32 =
+    (11 | (32 << 8) | PixelFormatGDI | PixelFormatAlpha | PixelFormatPAlpha) as i32;
+
+#[derive(Clone, Copy, Default)]
+struct WindowIcons {
+    small: usize,
+    big: usize,
+}
+
+static CACHED_WINDOW_ICONS: OnceLock<WindowIcons> = OnceLock::new();
 
 thread_local! {
     static WINDOW_COUNT: Cell<usize> = const { Cell::new(0) };
@@ -124,12 +159,15 @@ fn run() -> Result<()> {
     }));
 
     let hinstance = unsafe { GetModuleHandleW(None) }.context("Failed to get module handle")?;
+    let icons = cached_window_icons(hinstance);
     let class_name = to_wide(WINDOW_CLASS_NAME);
 
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinstance.into(),
+        hIcon: HICON(icons.big as *mut core::ffi::c_void),
+        hIconSm: HICON(icons.small as *mut core::ffi::c_void),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
         hbrBackground: HBRUSH(std::ptr::null_mut()),
         lpszClassName: PCWSTR(class_name.as_ptr()),
@@ -200,6 +238,31 @@ fn run() -> Result<()> {
             key: u16::from(b'E'),
             cmd: app::ID_ACCEL_EXTENSIONS,
         },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: VK_OEM_COMMA.0,
+            cmd: ID_ACCEL_SETTINGS,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: u16::from(b'D'),
+            cmd: ID_ACCEL_BOOKMARK,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: u16::from(b'B'),
+            cmd: ID_ACCEL_BOOKMARKS_MANAGE,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: u16::from(b'H'),
+            cmd: ID_ACCEL_HISTORY,
+        },
+        ACCEL {
+            fVirt: FCONTROL | FVIRTKEY,
+            key: u16::from(b'J'),
+            cmd: ID_ACCEL_DOWNLOADS,
+        },
     ];
     for digit in 0..9u16 {
         accels.push(ACCEL {
@@ -250,6 +313,7 @@ fn run() -> Result<()> {
     }
 
     let _ = unsafe { DestroyAcceleratorTable(haccel) };
+    destroy_cached_window_icons();
     Ok(())
 }
 
@@ -287,6 +351,8 @@ fn spawn_browser_window(
         )
     }
     .context("Failed to create browser window")?;
+
+    apply_window_icons(hwnd, cached_window_icons(hinstance));
 
     let config_for_spawn = Rc::clone(&config);
     let on_new_window: Rc<dyn Fn(bool)> = Rc::new(move |private| {
@@ -326,6 +392,188 @@ fn spawn_browser_window(
     let _ = unsafe { UpdateWindow(hwnd) };
     app.focus_address_bar();
     Ok(())
+}
+
+fn destroy_cached_window_icons() {
+    if let Some(icons) = CACHED_WINDOW_ICONS.get() {
+        if icons.big != 0 {
+            let _ = unsafe { DestroyIcon(HICON(icons.big as *mut core::ffi::c_void)) };
+        }
+        if icons.small != 0 && icons.small != icons.big {
+            let _ = unsafe { DestroyIcon(HICON(icons.small as *mut core::ffi::c_void)) };
+        }
+    }
+}
+
+fn cached_window_icons(hinstance: HMODULE) -> WindowIcons {
+    *CACHED_WINDOW_ICONS.get_or_init(|| {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        load_window_icons_from_dir(exe_dir.as_deref(), Some(hinstance))
+    })
+}
+
+fn apply_window_icons(hwnd: HWND, icons: WindowIcons) {
+    if icons.big != 0 {
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icons.big as isize)),
+            );
+        }
+    }
+    if icons.small != 0 {
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icons.small as isize)),
+            );
+        }
+    }
+}
+
+fn load_window_icons_from_dir(exe_dir: Option<&Path>, hinstance: Option<HMODULE>) -> WindowIcons {
+    let small_w = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let small_h = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+    let big_w = unsafe { GetSystemMetrics(SM_CXICON) }.max(32);
+    let big_h = unsafe { GetSystemMetrics(SM_CYICON) }.max(32);
+
+    let mut small = 0usize;
+    let mut big = 0usize;
+
+    if let Some(dir) = exe_dir {
+        let ico_path = dir.join("myna.ico");
+        if ico_path.is_file() {
+            let wide = to_wide(&ico_path.to_string_lossy());
+            small = load_ico_handle(&wide, small_w, small_h);
+            big = load_ico_handle(&wide, big_w, big_h);
+        }
+
+        if small == 0 || big == 0 {
+            let png_path = dir.join("logo.png");
+            if png_path.is_file() {
+                let (png_small, png_big) =
+                    load_png_hicons(&png_path, small_w, small_h, big_w, big_h);
+                if small == 0 {
+                    small = png_small;
+                }
+                if big == 0 {
+                    big = png_big;
+                }
+            }
+        }
+    }
+
+    if let Some(hinst) = hinstance {
+        if small == 0 {
+            small = load_embedded_ico_handle(hinst, small_w, small_h);
+        }
+        if big == 0 {
+            big = load_embedded_ico_handle(hinst, big_w, big_h);
+        }
+    }
+
+    WindowIcons { small, big }
+}
+
+fn load_ico_handle(wide_path: &[u16], cx: i32, cy: i32) -> usize {
+    unsafe {
+        LoadImageW(
+            None,
+            PCWSTR(wide_path.as_ptr()),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_LOADFROMFILE,
+        )
+    }
+    .map(|h| h.0 as usize)
+    .unwrap_or(0)
+}
+
+fn load_embedded_ico_handle(hinstance: HMODULE, cx: i32, cy: i32) -> usize {
+    unsafe {
+        LoadImageW(
+            Some(hinstance.into()),
+            PCWSTR(core::ptr::without_provenance::<u16>(1)),
+            IMAGE_ICON,
+            cx,
+            cy,
+            Default::default(),
+        )
+    }
+    .map(|h| h.0 as usize)
+    .unwrap_or(0)
+}
+
+fn load_png_hicons(
+    path: &Path,
+    small_w: i32,
+    small_h: i32,
+    big_w: i32,
+    big_h: i32,
+) -> (usize, usize) {
+    let wide = to_wide(&path.to_string_lossy());
+    let mut src_bitmap: *mut GpBitmap = std::ptr::null_mut();
+    if unsafe { GdipCreateBitmapFromFile(PCWSTR(wide.as_ptr()), &mut src_bitmap) } != GdipOk
+        || src_bitmap.is_null()
+    {
+        return (0, 0);
+    }
+
+    let small = scaled_gpbitmap_to_hicon(src_bitmap, small_w, small_h);
+    let big = scaled_gpbitmap_to_hicon(src_bitmap, big_w, big_h);
+    unsafe { GdipDisposeImage(src_bitmap as *mut GpImage) };
+    (small, big)
+}
+
+fn scaled_gpbitmap_to_hicon(src_bitmap: *mut GpBitmap, width: i32, height: i32) -> usize {
+    if src_bitmap.is_null() || width <= 0 || height <= 0 {
+        return 0;
+    }
+    let mut bits = vec![0u8; (width * height * 4) as usize];
+    let mut dst_bitmap: *mut GpBitmap = std::ptr::null_mut();
+    if unsafe {
+        GdipCreateBitmapFromScan0(
+            width,
+            height,
+            width * 4,
+            PIXEL_FORMAT_32BPP_PARGB,
+            Some(bits.as_mut_ptr()),
+            &mut dst_bitmap,
+        )
+    } != GdipOk
+        || dst_bitmap.is_null()
+    {
+        return 0;
+    }
+
+    let mut gfx: *mut GpGraphics = std::ptr::null_mut();
+    let mut hicon = HICON::default();
+    if unsafe { GdipGetImageGraphicsContext(dst_bitmap as *mut GpImage, &mut gfx) } == GdipOk
+        && !gfx.is_null()
+    {
+        unsafe {
+            GdipSetInterpolationMode(gfx, InterpolationModeHighQualityBicubic);
+            GdipDrawImageRect(
+                gfx,
+                src_bitmap as *mut GpImage,
+                0.0,
+                0.0,
+                width as f32,
+                height as f32,
+            );
+            GdipDeleteGraphics(gfx);
+            let _ = GdipCreateHICONFromBitmap(dst_bitmap, &mut hicon);
+        }
+    }
+    unsafe { GdipDisposeImage(dst_bitmap as *mut GpImage) };
+    hicon.0 as usize
 }
 
 fn get_app(hwnd: HWND) -> Option<Rc<App>> {
@@ -502,9 +750,24 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETFOCUS => {
             if let Some(app) = get_app(hwnd) {
-                app.focus_webview();
+                app.on_main_focus();
             }
             LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_FOCUS_NEWTAB_ADDRESS {
+                if let Some(app) = get_app(hwnd) {
+                    app.on_newtab_focus_timer();
+                }
+                return LRESULT(0);
+            }
+            if wparam.0 == TIMER_DOWNLOADS_AUTOHIDE {
+                if let Some(app) = get_app(hwnd) {
+                    app.on_downloads_autohide_timer();
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u16;
@@ -522,6 +785,18 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_FOCUS_ADDRESS => {
             if let Some(app) = get_app(hwnd) {
                 app.focus_address_bar();
+            }
+            LRESULT(0)
+        }
+        WM_APP_ADDRESS_CHANGED => {
+            if let Some(app) = get_app(hwnd) {
+                app.on_address_changed();
+            }
+            LRESULT(0)
+        }
+        WM_APP_AUTOCOMPLETE_SELECT => {
+            if let Some(app) = get_app(hwnd) {
+                app.on_autocomplete_select(wparam.0);
             }
             LRESULT(0)
         }
@@ -549,6 +824,69 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(app) = get_app(hwnd) {
                     app.on_update_available(update);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS_UPDATE_RESULT => {
+            if lparam.0 != 0 {
+                let res = *unsafe { Box::from_raw(lparam.0 as *mut SettingsUpdateCheckResult) };
+                if let Some(app) = get_app(hwnd) {
+                    app.on_settings_update_result(res);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_MEMORY_UPDATE => {
+            if lparam.0 != 0 {
+                let snap = *unsafe { Box::from_raw(lparam.0 as *mut memory::MemorySnapshot) };
+                if let Some(app) = get_app(hwnd) {
+                    app.on_memory_update(snap);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_MEMORY_SAVER_TICK => {
+            if let Some(app) = get_app(hwnd) {
+                app.on_memory_saver_tick();
+            }
+            LRESULT(0)
+        }
+        WM_APP_SHOW_ERROR_PAGE => {
+            if lparam.0 != 0 {
+                let pending = *unsafe { Box::from_raw(lparam.0 as *mut PendingErrorPage) };
+                if let Some(app) = get_app(hwnd) {
+                    app.show_deferred_error_page(pending);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_DOWNLOADS_OPEN_FOLDER => {
+            if let Some(app) = get_app(hwnd) {
+                app.open_downloads_folder();
+            }
+            LRESULT(0)
+        }
+        WM_APP_DOWNLOADS_CLEAR => {
+            if let Some(app) = get_app(hwnd) {
+                app.clear_completed_downloads();
+            }
+            LRESULT(0)
+        }
+        WM_APP_DOWNLOAD_OPEN_ITEM => {
+            if let Some(app) = get_app(hwnd) {
+                app.open_download_item(wparam.0 as u64);
+            }
+            LRESULT(0)
+        }
+        WM_APP_DOWNLOAD_REVEAL_ITEM => {
+            if let Some(app) = get_app(hwnd) {
+                app.reveal_download_item(wparam.0 as u64);
+            }
+            LRESULT(0)
+        }
+        WM_APP_DOWNLOAD_CANCEL_ITEM => {
+            if let Some(app) = get_app(hwnd) {
+                app.cancel_download_item(wparam.0 as u64);
             }
             LRESULT(0)
         }
@@ -823,5 +1161,21 @@ mod tests {
             compute_style_for_size_kind(max_style, SIZE_RESTORED).expect("restore thick frame");
         assert_ne!(rest_style & WS_THICKFRAME.0, 0);
         assert_eq!(compute_style_for_size_kind(rest_style, SIZE_RESTORED), None);
+    }
+
+    #[test]
+    fn loads_icon_fallback_from_logo_png_when_ico_missing() {
+        let _gdiplus = GdiPlusGuard::startup().expect("GDI+ should start");
+        let missing = std::env::temp_dir().join("myna_nonexistent_dir_ico_test");
+        let empty = load_window_icons_from_dir(Some(&missing), None);
+        assert_eq!(empty.small, 0);
+        assert_eq!(empty.big, 0);
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if repo_root.join("logo.png").is_file() {
+            let loaded = load_window_icons_from_dir(Some(repo_root), None);
+            assert_ne!(loaded.small, 0);
+            assert_ne!(loaded.big, 0);
+        }
     }
 }

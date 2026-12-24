@@ -1,6 +1,6 @@
 # Myna
 
-Myna is a lightweight, fast, native Windows 10/11 web browser written in Rust. It pairs a custom GDI+ "Candy / Sleek" toolbar UI (gradient toolbar, pill address bar with lock icon and focus glow, rounded vector buttons, and light/dark palettes) via the `windows` crate with the OS-provided Microsoft Edge WebView2 runtime via `webview2-com`, producing a single standalone executable with no bundled Chromium, Node.js, or external image/DLL assets.
+Myna is a lightweight, fast, native Windows 10/11 web browser written in Rust. It pairs a custom GDI+ "Candy / Sleek" chrome (`v0.9.5` hardened Chrome/WebView2 UI with refined top bar, centered 60%-capped pill address bar with inner shadow & focus glow, rounded `18×18` vector buttons, and light/dark palettes) via the `windows` crate with the OS-provided Microsoft Edge WebView2 runtime via `webview2-com`, producing a single standalone executable with no bundled Chromium, Node.js, or external image/DLL assets.
 
 ## Requirements
 
@@ -30,8 +30,9 @@ cargo run
 
 ## Data & Configuration Paths
 
-- **Settings:** `%APPDATA%\MyBrowser\config.json`
-- **Extensions manifest:** `%APPDATA%\MyBrowser\extensions.json`
+- **Data & Configuration Paths:** `%APPDATA%\MyBrowser\config.json`, `bookmarks.json`, `history.db`, `downloads.json`, `extensions.json`, and `%LOCALAPPDATA%\MyBrowser\WebView2\`
+- **Downloads, Bookmarks & History (`v0.9.0`–`v0.9.2`):** Configurable download location (`%USERPROFILE%\Downloads` by default), optional Save As prompt (`ask_where_to_save`), downloads bar toggles & Settings list, bookmarks via address-bar Star (`Ctrl+D`) / `Bookmarks` popup & manager (`Ctrl+B`), and local SQLite browsing history (`myna://history`, `Ctrl+H`) with recording toggle and auto-delete policy in `myna://settings`.
+- **Extensions manifest (`v0.9.3` deduplicated on load/install):** `%APPDATA%\MyBrowser\extensions.json`
 - **Unpacked extensions:** `%LOCALAPPDATA%\MyBrowser\WebView2\Extensions\`
 - **WebView2 user data:** `%LOCALAPPDATA%\MyBrowser\WebView2\`
 
@@ -52,9 +53,14 @@ cargo run
 | `Alt+Right` | Go forward |
 | `Ctrl+Shift+N` | Open a new InPrivate window |
 | `Ctrl+Shift+E` | Open Extensions manager |
+| `Ctrl+D` | Toggle bookmark for current page |
+| `Ctrl+B` | Open Bookmarks manager |
+| `Ctrl+H` | Open History (`myna://history`) |
+| `Ctrl+J` | Open Downloads popup |
+| `Ctrl+,` | Open Settings (`myna://settings`) |
 | `F12` | Open WebView2 DevTools (debug builds only) |
 
 ## Version & License
 
-- Current version: `0.6.5`
+- Current version: `0.9.0`
 - License: MIT
